@@ -136,7 +136,10 @@ def run(args: argparse.Namespace) -> int:
     seed = match_seed(args.pr_number, args.commit)
     opponent = pick_opponent(roster, args.author, seed)
     if opponent is None:
-        errors.append("no registered opponent available yet")
+        errors.append(
+            "no registered opponent available: the base branch must list at least "
+            f"one player besides {args.author}"
+        )
         return emit(
             build_payload(
                 author=args.author,
