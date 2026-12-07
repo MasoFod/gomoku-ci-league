@@ -16,12 +16,13 @@ from dataclasses import dataclass, field
 from arena.board import BLACK, COLOR_NAMES, WHITE, Board, IllegalMove, opponent
 from arena.protocol import (
     FIRST_MOVE,
-    GAME_TIMEOUT_MS,
     MAX_OUTPUT_BYTES,
+    PLAYER_TIME_MS,
     REASON_CRASH,
     REASON_DRAW,
     REASON_FIVE,
     REASON_ILLEGAL,
+    REASON_INFRA,
     REASON_PROTOCOL,
     REASON_TIMEOUT,
     STARTUP_TIMEOUT_MS,
@@ -34,6 +35,7 @@ from arena.sandbox import PlayerSource, Sandbox
 
 _TIMEOUT = object()
 _EOF = object()
+_OVERLONG = object()
 
 
 _QUEUE_DEPTH = 8
@@ -45,6 +47,10 @@ class _Channel:
     The queue is deliberately small: a player that floods stdout must not be
     able to grow the referee's memory.  Extra lines are dropped, which only ever
     hurts the flooding player (it loses on a protocol violation).
+
+    Reads are size-bounded too.  Iterating ``proc.stdout`` would buffer a whole
+    line in the referee before any limit could be applied, so a player writing a
+    gigabyte without a newline would OOM the judge instead of losing.
     """
 
     def __init__(self, proc: subprocess.Popen) -> None:
@@ -60,9 +66,19 @@ class _Channel:
             return False
 
     def _pump(self) -> None:
+        stdout = self.proc.stdout
         try:
-            for line in self.proc.stdout:
-                if not self._offer(line[:MAX_OUTPUT_BYTES]):
+            while True:
+                line = stdout.readline(MAX_OUTPUT_BYTES + 1)
+                if not line:
+                    break
+                # readline(size) stops at the limit without a newline: the line
+                # is over budget, and truncating it would let a player smuggle
+                # arbitrary output past the size check.
+                if len(line) > MAX_OUTPUT_BYTES and not line.endswith("\n"):
+                    self._offer(_OVERLONG)
+                    return
+                if not self._offer(line):
                     continue  # drop the surplus line
         except (ValueError, OSError):
             pass
@@ -155,13 +171,15 @@ def play_game(
 ) -> GameResult:
     """Play a single game and return its verdict.  Never raises on player faults."""
     started = time.monotonic()
-    deadline = started + GAME_TIMEOUT_MS / 1000.0
     board = Board()
     moves: list[Move] = []
     channels: dict[int, _Channel] = {
         BLACK: _Channel(sandbox.spawn(black)),
         WHITE: _Channel(sandbox.spawn(white)),
     }
+    # Each side owns a bank and only its own moves are charged to it.  A shared
+    # clock would make the verdict depend on whose turn it happened to be.
+    bank = {BLACK: PLAYER_TIME_MS / 1000.0, WHITE: PLAYER_TIME_MS / 1000.0}
 
     try:
         for color in (BLACK, WHITE):
@@ -171,24 +189,35 @@ def play_game(
         last = FIRST_MOVE
         opened = {BLACK: False, WHITE: False}
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            channel = channels[turn]
+            if bank[turn] <= 0:
                 return _verdict(
                     black, white, COLOR_NAMES[opponent(turn)], moves, REASON_TIMEOUT, started
                 )
-
-            channel = channels[turn]
             if not channel.send(last):
                 return _verdict(
                     black, white, COLOR_NAMES[opponent(turn)], moves, REASON_CRASH, started
                 )
 
-            budget_ms = STEP_TIMEOUT_MS if opened[turn] else STARTUP_TIMEOUT_MS
-            raw = channel.read(min(budget_ms / 1000.0, remaining))
+            startup = not opened[turn]
+            window_ms = STARTUP_TIMEOUT_MS if startup else STEP_TIMEOUT_MS
+            began = time.monotonic()
+            raw = channel.read(min(window_ms / 1000.0, bank[turn]))
+            bank[turn] -= time.monotonic() - began
             opened[turn] = True
+
             if raw is _TIMEOUT:
+                if startup:
+                    # The wide first-move window also absorbs container boot.  A
+                    # miss here cannot be attributed to the program, so the game
+                    # is replayed rather than scored.
+                    return _verdict(black, white, None, moves, REASON_INFRA, started)
                 return _verdict(
                     black, white, COLOR_NAMES[opponent(turn)], moves, REASON_TIMEOUT, started
+                )
+            if raw is _OVERLONG:
+                return _verdict(
+                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_PROTOCOL, started
                 )
             if raw is _EOF:
                 return _verdict(
@@ -222,6 +251,11 @@ def play_game(
     finally:
         for channel in channels.values():
             channel.close()
+            # Killing the docker client does not stop the container, so every
+            # finished game reaps its own sandboxes.  Waiting until the whole
+            # series ends would let a hung player hold a core for a whole
+            # tournament.
+            sandbox.release(channel.proc)
 
 
 def _verdict(
@@ -245,14 +279,27 @@ def _verdict(
 def play_series(
     challenger: PlayerSource, opponent_: PlayerSource, sandbox: Sandbox, games: int = 2
 ) -> list[GameResult]:
-    """Play ``games`` games alternating colours so neither side keeps first move."""
+    """Play ``games`` games alternating colours so neither side keeps first move.
+
+    A game lost to a sandbox that never came up is replayed once.  Kept in the
+    list even if the replay fails too: dropping it would shift the colours of
+    every later game.
+    """
     results: list[GameResult] = []
     for index in range(games):
-        if index % 2 == 0:
-            results.append(play_game(challenger, opponent_, sandbox))
-        else:
-            results.append(play_game(opponent_, challenger, sandbox))
+        first, second = (
+            (challenger, opponent_) if index % 2 == 0 else (opponent_, challenger)
+        )
+        result = play_game(first, second, sandbox)
+        if result.reason == REASON_INFRA:
+            result = play_game(first, second, sandbox)
+        results.append(result)
     return results
+
+
+def has_infrastructure_failure(results: list[GameResult]) -> bool:
+    """True when a game could not be played for reasons outside the programs."""
+    return any(result.reason == REASON_INFRA for result in results)
 
 
 def summarise(

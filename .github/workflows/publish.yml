@@ -1,0 +1,72 @@
+name: Publish tournament
+
+# Forwards the JSON a tournament produced to the league server.
+#
+# Deliberately separate from the tournament jobs: those run player code and hold
+# no secrets, this job never runs a player and is the only place a tournament
+# result is allowed to mint an OIDC token.  Without it the 90-minute round robin
+# writes an artifact that nobody ever reads.
+
+on:
+  workflow_run:
+    workflows: ["Playoff", "Masters"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # A round robin that hit its timeout still produced usable pairings, because
+    # arena.league writes its output after every pairing.  Only a cancelled run
+    # is skipped.
+    if: github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Check out the trusted default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download the tournament results
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "league-result-*"
+          path: artifact
+          merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Did we get a result?
+        id: found
+        run: |
+          if [ -f artifact/result.json ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            wc -c < artifact/result.json
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "no tournament artifact for run ${{ github.event.workflow_run.id }}"
+          fi
+
+      - name: Submit the results
+        if: steps.found.outputs.ok == 'true'
+        env:
+          ARENA_ENDPOINT: ${{ vars.ARENA_ENDPOINT }}
+          ARENA_HMAC_KEY: ${{ secrets.ARENA_HMAC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ARENA_ENDPOINT}" ]; then
+            echo "ARENA_ENDPOINT repository variable is not set" >&2
+            exit 1
+          fi
+          python3 -m arena.report \
+            --result artifact/result.json \
+            --endpoint "${ARENA_ENDPOINT%/}/api/results"

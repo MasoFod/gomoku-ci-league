@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arena.board import COLOR_NAMES, BLACK
-from arena.referee import play_series, summarise
+from arena.protocol import INFRA_MESSAGE
+from arena.referee import has_infrastructure_failure, play_series, summarise
 from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox
 from arena.validate import entry_path, validate
 
@@ -166,6 +167,13 @@ def run(args: argparse.Namespace) -> int:
     draws = len(results) - wins - losses
     print(f"{args.author} vs {opponent}: {score:.1f}/{len(results)} (W{wins} D{draws} L{losses})")
 
+    # A game that never started is not a result.  Recording it with status "ok"
+    # would move both ratings on the strength of a slow runner.
+    infra = has_infrastructure_failure(results)
+    if infra:
+        errors.append(INFRA_MESSAGE)
+        print(INFRA_MESSAGE, file=sys.stderr)
+
     return emit(
         build_payload(
             author=args.author,
@@ -174,9 +182,9 @@ def run(args: argparse.Namespace) -> int:
             opponent=opponent,
             score=score,
             games=[result.to_dict() for result in results],
-            errors=[],
+            errors=errors,
             warnings=warnings,
-            status="ok",
+            status="infra" if infra else "ok",
         ),
         0,
     )

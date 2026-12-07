@@ -201,6 +201,8 @@ jobs:
               core.info('not a pull-request match, nothing to comment on');
               return;
             }
+            // "infra" means nothing was scored because the sandbox itself failed;
+            // that is not the author's fault and must not read like a rejection.
             const lines = result.status === 'ok'
               ? [
                   `**${result.challenger}** vs **${result.opponent}**`,
@@ -213,7 +215,9 @@ jobs:
                     `| ${i + 1} | ${g.black} | ${g.white} | ${g.winner ?? 'draw'} | ${g.reason} | ${g.moves.length} |`
                   ),
                 ]
-              : ['This pull request cannot be accepted:', '', ...result.errors.map(e => `- ${e}`)];
+              : result.status === 'infra'
+                ? ['This match was not scored:', '', ...result.errors.map(e => `- ${e}`)]
+                : ['This pull request cannot be accepted:', '', ...result.errors.map(e => `- ${e}`)];
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,

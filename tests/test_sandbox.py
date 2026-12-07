@@ -1,6 +1,6 @@
 import unittest
 
-from arena.sandbox import DEFAULT_IMAGE, docker_run_arguments
+from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox, docker_run_arguments
 
 
 class SandboxImageTests(unittest.TestCase):
@@ -36,11 +36,24 @@ class DockerHardeningTests(unittest.TestCase):
 
     def test_resource_limits_present(self):
         self.assertEqual(self.value_of("--memory"), "256m")
+        self.assertEqual(self.value_of("--memory-swap"), "256m")
         self.assertEqual(self.value_of("--pids-limit"), "64")
         self.assertEqual(self.value_of("--cpus"), "1")
+        self.assertEqual(self.value_of("--ulimit"), "nofile=256:256")
+
+    def test_an_init_reaps_orphans(self):
+        self.assertIn("--init", self.args)
 
     def test_player_is_mounted_read_only(self):
         self.assertIn("/tmp/work:/player:ro", self.args)
+
+
+class SandboxReleaseTests(unittest.TestCase):
+    def test_release_stops_the_process_before_the_next_game(self):
+        with Sandbox(mode="local") as sandbox:
+            proc = sandbox.spawn(PlayerSource("sleeper", "import time\ntime.sleep(60)\n"))
+            sandbox.release(proc)
+            self.assertIsNotNone(proc.poll(), "release must not leave the player running")
 
 
 if __name__ == "__main__":

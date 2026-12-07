@@ -5,6 +5,7 @@ from arena.protocol import (
     REASON_CRASH,
     REASON_FIVE,
     REASON_ILLEGAL,
+    REASON_INFRA,
     REASON_PROTOCOL,
     REASON_TIMEOUT,
 )
@@ -73,12 +74,19 @@ class RefereeTests(unittest.TestCase):
         original = referee_module.STEP_TIMEOUT_MS
         original_startup = referee_module.STARTUP_TIMEOUT_MS
         referee_module.STEP_TIMEOUT_MS = 250
-        referee_module.STARTUP_TIMEOUT_MS = 250
+        referee_module.STARTUP_TIMEOUT_MS = 2_000
         try:
-            black = scripted("black-bot", [(5, 5)] * 300)
+            black = scripted("black-bot", [(0, 0), (2, 0), (4, 0), (6, 0), (8, 0)])
+            # Answers once, then hangs: a miss on the *first* move is attributed
+            # to the sandbox instead (see the infra tests below).
             white = raw(
                 "white-bot",
-                "import sys, time\nsys.stdin.readline()\nsys.stdin.readline()\ntime.sleep(5)\n",
+                "import sys, time\n"
+                "sys.stdin.readline()\n"
+                "sys.stdin.readline()\n"
+                "sys.stdout.write('1 1' + chr(10)); sys.stdout.flush()\n"
+                "sys.stdin.readline()\n"
+                "time.sleep(5)\n",
             )
             result = play_game(black, white, self.sandbox)
         finally:
@@ -86,6 +94,20 @@ class RefereeTests(unittest.TestCase):
             referee_module.STARTUP_TIMEOUT_MS = original_startup
         self.assertEqual(result.winner, "black")
         self.assertEqual(result.reason, REASON_TIMEOUT)
+
+    def test_first_move_timeout_is_not_charged_to_the_player(self):
+        # The wide first-move window also covers container boot, so a miss there
+        # cannot be attributed to the program: the series replays it instead.
+        original = referee_module.STARTUP_TIMEOUT_MS
+        referee_module.STARTUP_TIMEOUT_MS = 100
+        try:
+            black = scripted("black-bot", [(5, 5)] * 300)
+            sleepy = raw("sleepy-bot", "import time\ntime.sleep(5)\n")
+            result = play_game(black, sleepy, self.sandbox)
+        finally:
+            referee_module.STARTUP_TIMEOUT_MS = original
+        self.assertIsNone(result.winner)
+        self.assertEqual(result.reason, REASON_INFRA)
 
     def test_slow_startup_is_tolerated(self):
         # A container can take ~1s to come up; that must not cost the player the game.
@@ -119,6 +141,52 @@ class RefereeTests(unittest.TestCase):
         result = play_game(black, flood, self.sandbox)
         self.assertEqual(result.winner, "black")
         self.assertEqual(result.reason, REASON_PROTOCOL)
+
+    def test_overlong_line_loses_without_buffering(self):
+        # A player that writes a huge line with no newline used to be buffered in
+        # full by the referee; the size limit has to bite while reading.
+        black = scripted("black-bot", [(5, 5)] * 300)
+        flood = raw(
+            "flood-bot",
+            "import sys\nsys.stdin.readline()\n"
+            "sys.stdout.write('x' * 100000)\nsys.stdout.flush()\n",
+        )
+        result = play_game(black, flood, self.sandbox)
+        self.assertEqual(result.winner, "black")
+        self.assertEqual(result.reason, REASON_PROTOCOL)
+
+    def test_only_the_slow_player_runs_out_of_time(self):
+        # Each side owns a bank, so burning the clock cannot make the fast player
+        # lose: black spends 0.25s a move against a 0.4s bank.
+        original_bank = referee_module.PLAYER_TIME_MS
+        original_step = referee_module.STEP_TIMEOUT_MS
+        referee_module.PLAYER_TIME_MS = 400
+        referee_module.STEP_TIMEOUT_MS = 5_000
+        try:
+            black = raw(
+                "slow-bot",
+                "\n".join(
+                    [
+                        "import sys, time",
+                        "sys.stdin.readline()",
+                        "for x in range(15):",
+                        "    if not sys.stdin.readline():",
+                        "        break",
+                        "    time.sleep(0.25)",
+                        "    sys.stdout.write(str(x) + ' 0' + chr(10))",
+                        "    sys.stdout.flush()",
+                    ]
+                )
+                + "\n",
+            )
+            white = scripted("fast-bot", [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)])
+            result = play_game(black, white, self.sandbox)
+        finally:
+            referee_module.PLAYER_TIME_MS = original_bank
+            referee_module.STEP_TIMEOUT_MS = original_step
+        self.assertEqual(result.winner, "white")
+        self.assertEqual(result.reason, REASON_TIMEOUT)
+        self.assertLessEqual(len(result.moves), 4)
 
     def test_series_alternates_colours(self):
         a = scripted("same", [(7, 7)])

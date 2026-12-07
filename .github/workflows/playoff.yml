@@ -13,7 +13,10 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Same roster and the same number of games as the masters round robin, so it
+    # gets the same ceiling: 8 players is 28 pairings and 56 games, which cannot
+    # fit in 45 minutes if the games are slow.
+    timeout-minutes: 90
     steps:
       - name: Check out the default branch
         uses: actions/checkout@v4

@@ -14,9 +14,11 @@ moves, a full board is a draw.
 A player loses immediately when it:
 
   * emits anything that is not exactly two decimal integers,
+  * emits a single line longer than MAX_OUTPUT_BYTES (it is never truncated:
+    the referee must not buffer unbounded player output),
   * plays outside the board or on an occupied intersection,
-  * takes longer than STEP_TIMEOUT_MS for one move (STARTUP_TIMEOUT_MS for the
-    very first move, to absorb container start-up),
+  * takes longer than STEP_TIMEOUT_MS for one move,
+  * runs out of its own PLAYER_TIME_MS bank,
   * exits or closes stdout before the referee is done.
 
 Writes to stderr are discarded and never affect the outcome.  The referee
@@ -28,9 +30,13 @@ from __future__ import annotations
 
 STEP_TIMEOUT_MS = 1_000
 # Container start-up costs a few hundred milliseconds.  The very first move of
-# each player gets a wider window so that machine load cannot decide a game.
+# each player gets a wider window so that machine load cannot decide a game; it
+# is charged as infrastructure time rather than as a lost game.
 STARTUP_TIMEOUT_MS = 5_000
-GAME_TIMEOUT_MS = 60_000
+# Per-player bank.  Only a player's own thinking time is charged to it, so a
+# slow opponent can never cost the other side the game, and two 30s banks keep
+# the same 60s ceiling on a game that the old shared clock enforced.
+PLAYER_TIME_MS = 30_000
 MAX_OUTPUT_BYTES = 4_096
 
 FIRST_MOVE = "-1 -1"
@@ -39,6 +45,17 @@ REASON_TIMEOUT = "timeout"
 REASON_ILLEGAL = "illegal_move"
 REASON_PROTOCOL = "protocol_violation"
 REASON_CRASH = "process_exit"
+# The player missed the wide first-move window, which also covers container
+# start-up.  That is not attributable to the program, so such a game is replayed
+# and never scored.
+REASON_INFRA = "infrastructure_timeout"
+
+# Shown on the pull request when a match produced no playable result, so the
+# author knows a replay is worthwhile rather than a fix.
+INFRA_MESSAGE = (
+    "the sandbox did not start in time, so this result is not attributable to "
+    "either player; it was not scored. Push again to replay."
+)
 REASON_FIVE = "five_in_a_row"
 REASON_DRAW = "board_full"
 

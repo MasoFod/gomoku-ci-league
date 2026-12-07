@@ -5,8 +5,8 @@ Two modes:
 ``docker`` (used in CI)
     Every player runs in its own disposable container with no network, a
     read-only root filesystem, no Linux capabilities, a non-root uid, capped
-    memory/PIDs/CPU and a 16 MiB tmpfs for scratch space.  This is the only mode
-    that ever executes untrusted code in CI.
+    memory/PIDs/CPU/file descriptors and a 16 MiB tmpfs for scratch space.  This
+    is the only mode that ever executes untrusted code in CI.
 
 ``local`` (developer machines)
     Runs the player with the current interpreter, isolated mode on, in a
@@ -55,11 +55,15 @@ def docker_run_arguments(
         "--name", name,
         # No network at all: a player cannot fetch, exfiltrate or attack.
         "--network", "none",
-        # Resource ceiling: memory, processes, CPU.
+        # Resource ceiling: memory, processes, CPU, file descriptors.
         "--memory", "256m",
         "--memory-swap", "256m",
         "--pids-limit", "64",
         "--cpus", "1",
+        "--ulimit", "nofile=256:256",
+        # A tiny init reaps orphans, so a player cannot leave stragglers behind
+        # for the lifetime of the container.
+        "--init",
         # Least privilege: no capabilities, no setuid escalation, read-only root.
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
@@ -88,6 +92,7 @@ class Sandbox:
         # able to traverse down to the mounted work directory.
         os.chmod(self._root, 0o755)
         self._containers: set[str] = set()
+        self._by_proc: dict[subprocess.Popen, str] = {}
 
     def __enter__(self) -> "Sandbox":
         return self
@@ -99,7 +104,8 @@ class Sandbox:
         """Remove leftover containers, then the temporary tree.
 
         Killing the ``docker run`` client does not necessarily stop the
-        container, so timed-out games are reaped explicitly here.
+        container, so timed-out games are reaped explicitly here and, per game,
+        in :meth:`release`.
         """
         if self.mode == "docker":
             for name in tuple(self._containers):
@@ -110,6 +116,7 @@ class Sandbox:
                     check=False,
                 )
             self._containers.clear()
+            self._by_proc.clear()
         shutil.rmtree(self._root, ignore_errors=True)
 
     def spawn(self, player: PlayerSource) -> subprocess.Popen:
@@ -120,6 +127,7 @@ class Sandbox:
         os.chmod(workdir, 0o755)
         os.chmod(entry, 0o644)
 
+        name = None
         if self.mode == "docker":
             name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex[:12]}"
             self._containers.add(name)
@@ -129,7 +137,7 @@ class Sandbox:
             cmd = [sys.executable, "-I", "-B", entry]
             cwd = workdir
 
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -138,3 +146,30 @@ class Sandbox:
             text=True,
             bufsize=1,
         )
+        if name is not None:
+            self._by_proc[proc] = name
+        return proc
+
+    def release(self, proc: subprocess.Popen) -> None:
+        """Stop and remove the sandbox behind ``proc`` right away.
+
+        A player that ignores EOF keeps its container alive after the ``docker
+        run`` client is killed, and every such container holds a full CPU.  In a
+        round robin that is enough to starve the rest of the tournament into
+        timeouts, so reaping is per game, not per series.
+        """
+        name = self._by_proc.pop(proc, None)
+        if name is not None:
+            self._containers.discard(name)
+            subprocess.run(
+                ["docker", "rm", "-f", name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass

@@ -15,7 +15,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arena.referee import play_series, summarise
+from arena.protocol import INFRA_MESSAGE
+from arena.referee import has_infrastructure_failure, play_series, summarise
 from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox
 
 TIMEOUT_S = 20
@@ -44,8 +45,22 @@ def load_player(root: Path, login: str) -> PlayerSource:
     return PlayerSource(login, entry.read_text("utf-8"))
 
 
+def write_results(path: Path, results: list[dict]) -> None:
+    """Write the results collected so far.
+
+    Called after every pairing: a job that is killed by its own timeout still
+    leaves a complete, parseable file covering the games that did finish.
+    """
+    path.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", "utf-8")
+
+
 def run_tournament(
-    root: Path, roster: list[str], kind: str, games: int, sandbox: Sandbox
+    root: Path,
+    roster: list[str],
+    kind: str,
+    games: int,
+    sandbox: Sandbox,
+    output: Path | None = None,
 ) -> list[dict]:
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     results: list[dict] = []
@@ -58,11 +73,14 @@ def run_tournament(
         draws = len(played) - wins - losses
         print(f"{kind}: {first} {score:.1f}/{len(played)} {second} (W{wins} D{draws} L{losses})")
 
+        infra = has_infrastructure_failure(played)
         results.append(
             {
                 "schema": SCHEMA_VERSION,
                 "kind": kind,
-                "status": "ok",
+                # An unfinished game is not a result: the server refuses to
+                # score it rather than moving two ratings on a slow runner.
+                "status": "infra" if infra else "ok",
                 "match_key": f"{kind}:{stamp}:{first}:{second}",
                 "challenger": first,
                 "opponent": second,
@@ -72,11 +90,13 @@ def run_tournament(
                 "first_color": "black",
                 "score": score,
                 "games": [game.to_dict() for game in played],
-                "errors": [],
+                "errors": [INFRA_MESSAGE] if infra else [],
                 "warnings": [],
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
         )
+        if output is not None:
+            write_results(output, results)
     return results
 
 
@@ -99,9 +119,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     with Sandbox(mode=args.sandbox, image=args.image) as sandbox:
-        results = run_tournament(args.root, roster, args.kind, args.games, sandbox)
+        results = run_tournament(
+            args.root, roster, args.kind, args.games, sandbox, output=args.output
+        )
 
-    args.output.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    write_results(args.output, results)
     print(f"{len(results)} matches scheduled for {len(roster)} players")
     return 0
 
