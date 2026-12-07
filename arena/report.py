@@ -96,9 +96,17 @@ def main(argv: list[str] | None = None) -> int:
 
     failures = 0
     for payload in payloads:
+        key = payload.get("match_key", "?")
+        if not payload.get("opponent"):
+            # Validation rejections and a variant with no registered opponent
+            # have nothing for the server to score.  The workflow still needs
+            # the payload for its PR comment and merge decision, so skipping it
+            # here keeps the report job successful instead of a 422.
+            print(f"{key}: no opponent, not sent")
+            continue
+
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         status, text = post(args.endpoint, body, build_headers(body, oidc_token, hmac_key))
-        key = payload.get("match_key", "?")
         if status == 409:
             print(f"{key}: already recorded (idempotent)")
         elif status >= 400:

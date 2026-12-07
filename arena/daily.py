@@ -138,6 +138,7 @@ def build_payload(
     commit: str,
     base_sha: str,
     opponent: str | None,
+    pr_number: int,
     score: float,
     games: list,
     errors: list[str],
@@ -153,6 +154,10 @@ def build_payload(
         "match_key": f"{commit}:{author}:{opponent or 'none'}:{variant.key}",
         "challenger": author,
         "opponent": opponent,
+        # The workflow keys its PR comment and auto-merge on this field, and the
+        # server uses it for PR-level dedup and the daily cap.  Zero means the
+        # run did not come from a pull request, so it is sent as null.
+        "pr_number": pr_number or None,
         "commit": commit,
         "base_sha": base_sha,
         "first_color": "black",
@@ -220,6 +225,7 @@ def run(args: argparse.Namespace) -> int:
                 commit=args.commit,
                 base_sha=args.base_sha,
                 opponent=None,
+                pr_number=args.pr_number,
                 score=0.0,
                 games=[],
                 errors=errors,
@@ -273,6 +279,7 @@ def play_variant(
             commit=args.commit,
             base_sha=args.base_sha,
             opponent=None,
+            pr_number=args.pr_number,
             score=0.0,
             games=[],
             errors=[],
@@ -309,6 +316,7 @@ def play_variant(
         commit=args.commit,
         base_sha=args.base_sha,
         opponent=opponent,
+        pr_number=args.pr_number,
         score=score,
         games=[result.to_dict() for result in results],
         errors=errors,

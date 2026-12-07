@@ -44,18 +44,19 @@ class DailyTests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(body, "utf-8")
 
-    def invoke(self, challenger_dir=None, sandbox="local"):
-        return main(
-            [
-                "--author", "alice",
-                "--challenger-dir", str(challenger_dir or self.incoming),
-                "--changed-files", str(self.changed),
-                "--commit", "abc123",
-                "--root", str(self.root),
-                "--output", str(self.output),
-                "--sandbox", sandbox,
-            ]
-        )
+    def invoke(self, challenger_dir=None, sandbox="local", pr_number=None):
+        argv = [
+            "--author", "alice",
+            "--challenger-dir", str(challenger_dir or self.incoming),
+            "--changed-files", str(self.changed),
+            "--commit", "abc123",
+            "--root", str(self.root),
+            "--output", str(self.output),
+            "--sandbox", sandbox,
+        ]
+        if pr_number is not None:
+            argv += ["--pr-number", str(pr_number)]
+        return main(argv)
 
     def payloads(self):
         return json.loads(self.output.read_text("utf-8"))
@@ -86,6 +87,13 @@ class DailyTests(unittest.TestCase):
         self.assertGreaterEqual(payload["score"], 0.0)
         self.assertLessEqual(payload["score"], float(DEFAULT_GAMES))
         self.assertEqual(payload["score"] * 2, int(payload["score"] * 2))
+        self.assertIsNone(payload["pr_number"], "a local run has no pull request")
+
+    def test_payload_carries_the_pr_number(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.invoke(pr_number=42)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.payloads()[0]["pr_number"], 42)
 
     def test_each_touched_entry_gets_its_own_match(self):
         for login in ("alice", "example-bot"):
