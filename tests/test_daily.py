@@ -8,8 +8,15 @@ from pathlib import Path
 
 from arena.daily import load_roster, main, pick_opponent
 
-REPO = Path(__file__).resolve().parent.parent
-EXAMPLE = (REPO / "players" / "example-bot" / "main.py").read_text("utf-8")
+# Deliberately inline: the test suite must not depend on which players happen to
+# be registered in the repository.
+SAMPLE_BOT = (
+    "import sys\n"
+    "sys.stdin.readline()\n"
+    "for _ in sys.stdin:\n"
+    "    sys.stdout.write('7 7' + chr(10))\n"
+    "    sys.stdout.flush()\n"
+)
 
 
 class DailyTests(unittest.TestCase):
@@ -17,9 +24,9 @@ class DailyTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         (self.root / "players" / "example-bot").mkdir(parents=True)
-        (self.root / "players" / "example-bot" / "main.py").write_text(EXAMPLE, "utf-8")
+        (self.root / "players" / "example-bot" / "main.py").write_text(SAMPLE_BOT, "utf-8")
         (self.root / "players" / "alice").mkdir(parents=True)
-        (self.root / "players" / "alice" / "main.py").write_text(EXAMPLE, "utf-8")
+        (self.root / "players" / "alice" / "main.py").write_text(SAMPLE_BOT, "utf-8")
         self.changed = self.root / "changed.txt"
         self.changed.write_text("players/alice/main.py\n", "utf-8")
         self.output = self.root / "result.json"
@@ -78,7 +85,7 @@ class DailyTests(unittest.TestCase):
         shutil.rmtree(self.root / "players" / "alice")
         incoming = self.root / "incoming" / "main.py"
         incoming.parent.mkdir()
-        incoming.write_text(EXAMPLE, "utf-8")
+        incoming.write_text(SAMPLE_BOT, "utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             code = self.invoke(challenger=incoming)
         self.assertEqual(code, 0)

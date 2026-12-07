@@ -6,8 +6,13 @@ from arena.daily import load_roster
 from arena.league import run_tournament
 from arena.sandbox import Sandbox
 
-REPO = Path(__file__).resolve().parent.parent
-EXAMPLE = (REPO / "players" / "example-bot" / "main.py").read_text("utf-8")
+SAMPLE_BOT = (
+    "import sys\n"
+    "sys.stdin.readline()\n"
+    "for _ in sys.stdin:\n"
+    "    sys.stdout.write('7 7' + chr(10))\n"
+    "    sys.stdout.flush()\n"
+)
 
 
 class LeagueTests(unittest.TestCase):
@@ -17,7 +22,7 @@ class LeagueTests(unittest.TestCase):
         for name in ("alice", "bob", "carol"):
             target = self.root / "players" / name
             target.mkdir(parents=True)
-            (target / "main.py").write_text(EXAMPLE, "utf-8")
+            (target / "main.py").write_text(SAMPLE_BOT, "utf-8")
 
     def tearDown(self):
         self._tmp.cleanup()
