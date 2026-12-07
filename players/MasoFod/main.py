@@ -1,88 +1,128 @@
-"""Reference player for the league.
+"""MasoFod's player.
 
-Copy this directory to ``players/<your-github-login>/`` and start editing.
-Only the Python 3 standard library is available, the program runs inside a
-container with no network, and a fresh process is started for every game.
+Shape-based heuristic.  Every empty point is scored twice: once as if we played
+there, once as if the opponent did.  Runs are graded by length *and* by how many
+open ends they still have, so a live three outranks a dead three and a live four
+outranks everything except an immediate five.
 
-Protocol recap: read ``start <colour>`` once, then loop over opponent moves,
-writing your own move one line at a time.  ``-1 -1`` means the board is empty
-and you move first.
+Deterministic: ties break toward the centre, then by scan order, so a match can
+be replayed from the same move list.
 """
 
 import sys
 
 SIZE = 15
-DIRECTIONS = ((1, 0), (0, 1), (1, 1), (1, -1))
 WIN = 5
+CENTRE = (SIZE - 1) // 2
+DIRECTIONS = ((1, 0), (0, 1), (1, 1), (1, -1))
+
+FIVE = 1_000_000
+OPEN_FOUR = 50_000
+CLOSED_FOUR = 10_000
+OPEN_THREE = 5_000
+CLOSED_THREE = 500
+OPEN_TWO = 100
+CLOSED_TWO = 10
+
+# Slightly favouring our own shapes breaks the symmetry of mirror openings.
+ATTACK_WEIGHT = 1.15
 
 
-def read_line():
+def read_move():
     line = sys.stdin.readline()
     if not line:
         return None
-    return line.split()
+    parts = line.split()
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
 
 
-def run_length(occupied, x, y, dx, dy):
-    """How many stones of ``occupied`` sit on the ray through (x, y)."""
-    total = 0
+def in_bounds(x, y):
+    return 0 <= x < SIZE and 0 <= y < SIZE
+
+
+def line_value(run, open_ends):
+    if run >= WIN:
+        return FIVE
+    if run == 4:
+        return OPEN_FOUR if open_ends == 2 else CLOSED_FOUR
+    if run == 3:
+        return OPEN_THREE if open_ends == 2 else CLOSED_THREE
+    if run == 2:
+        return OPEN_TWO if open_ends == 2 else CLOSED_TWO
+    return 1
+
+
+def shape_score(stones, occupied, x, y, dx, dy):
+    """Value of the line through (x, y) if a stone of ``stones`` were there."""
+    run = 1
+    open_ends = 0
     for sign in (1, -1):
         cx, cy = x + dx * sign, y + dy * sign
-        while 0 <= cx < SIZE and 0 <= cy < SIZE and (cx, cy) in occupied:
-            total += 1
+        while in_bounds(cx, cy) and (cx, cy) in stones:
+            run += 1
             cx += dx * sign
             cy += dy * sign
-    return total
+        if in_bounds(cx, cy) and (cx, cy) not in occupied:
+            open_ends += 1
+    return line_value(run, open_ends)
+
+
+def score_point(mine, theirs, occupied, x, y):
+    attack = 0
+    defence = 0
+    for dx, dy in DIRECTIONS:
+        attack += shape_score(mine, occupied, x, y, dx, dy)
+        defence += shape_score(theirs, occupied, x, y, dx, dy)
+    # The centre bonus never outweighs a real shape; it only settles ties.
+    centre = CENTRE - (abs(x - CENTRE) + abs(y - CENTRE)) // 2
+    return attack * ATTACK_WEIGHT + defence + centre
 
 
 def best_move(mine, theirs):
-    empty = [
-        (x, y)
-        for x in range(SIZE)
-        for y in range(SIZE)
-        if (x, y) not in mine and (x, y) not in theirs
-    ]
-    if not empty:
-        return None
-    if not mine and not theirs:
-        return (SIZE // 2, SIZE // 2)
+    occupied = mine | theirs
+    if not occupied:
+        return CENTRE, CENTRE
 
-    def attack(x, y):
-        return sum(run_length(mine, x, y, dx, dy) for dx, dy in DIRECTIONS)
-
-    def defend(x, y):
-        return sum(run_length(theirs, x, y, dx, dy) for dx, dy in DIRECTIONS)
-
-    # 1. finish the game now, 2. block an immediate loss, 3. otherwise grow.
-    for x, y in empty:
-        if any(run_length(mine, x, y, dx, dy) + 1 >= WIN for dx, dy in DIRECTIONS):
-            return (x, y)
-    for x, y in empty:
-        if any(run_length(theirs, x, y, dx, dy) + 1 >= WIN for dx, dy in DIRECTIONS):
-            return (x, y)
-    return max(empty, key=lambda p: attack(*p) * 2 + defend(*p))
+    best = None
+    best_score = None
+    for x in range(SIZE):
+        for y in range(SIZE):
+            if (x, y) in occupied:
+                continue
+            score = score_point(mine, theirs, occupied, x, y)
+            if best_score is None or score > best_score:
+                best_score = score
+                best = (x, y)
+    return best
 
 
 def main():
-    first = read_line()
-    if not first or first[0] != "start":
+    first = sys.stdin.readline()
+    if not first:
         return
+    header = first.split()
+    if len(header) != 2 or header[0] != "start":
+        return
+
     mine, theirs = set(), set()
     while True:
-        parts = read_line()
-        if parts is None:
-            return
-        try:
-            x, y = int(parts[0]), int(parts[1])
-        except (IndexError, ValueError):
-            return
-        if x >= 0:
-            theirs.add((x, y))
-        move = best_move(mine, theirs)
+        move = read_move()
         if move is None:
             return
-        mine.add(move)
-        sys.stdout.write(f"{move[0]} {move[1]}\n")
+        x, y = move
+        if x >= 0:
+            theirs.add((x, y))
+
+        chosen = best_move(mine, theirs)
+        if chosen is None:
+            return
+        mine.add(chosen)
+        sys.stdout.write(str(chosen[0]) + " " + str(chosen[1]) + "\n")
         sys.stdout.flush()
 
 
