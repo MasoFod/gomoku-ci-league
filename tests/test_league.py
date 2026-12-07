@@ -2,15 +2,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from arena import variants
 from arena.daily import load_roster
 from arena.league import run_tournament
 from arena.sandbox import Sandbox
 
 SAMPLE_BOT = (
     "import sys\n"
-    "sys.stdin.readline()\n"
+    "sys.stdin.readline()  # start\n"
+    "sys.stdin.readline()  # opening\n"
     "for _ in sys.stdin:\n"
-    "    sys.stdout.write('7 7' + chr(10))\n"
+    "    sys.stdout.write('0 0' + chr(10))\n"
     "    sys.stdout.flush()\n"
 )
 
@@ -43,8 +45,23 @@ class LeagueTests(unittest.TestCase):
 
     def test_roster_ignores_directories_without_program(self):
         (self.root / "players" / "dave").mkdir()
-        roster = load_roster(self.root)
+        roster = load_roster(self.root, variants.get("main"))
         self.assertEqual(roster, ["alice", "bob", "carol"])
+
+    def test_a_round_robin_plays_one_ladder_at_a_time(self):
+        # Only alice and bob ship a 20x20 program, so the variant's roster is
+        # those two and the results say which board they played on.
+        renju = variants.get("renju")
+        for name in ("alice", "bob"):
+            (self.root / "players" / name / renju.entry).write_text(SAMPLE_BOT, "utf-8")
+        with Sandbox(mode="local") as sandbox:
+            results = run_tournament(
+                self.root, ["alice", "bob"], "masters", 2, sandbox, variant=renju
+            )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["variant"], "renju")
+        self.assertIn("renju", results[0]["match_key"])
+        self.assertTrue(all(game["variant"] == "renju" for game in results[0]["games"]))
 
 
 if __name__ == "__main__":

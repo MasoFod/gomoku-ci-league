@@ -14,9 +14,9 @@ jobs:
   run:
     runs-on: ubuntu-latest
     # Same roster and the same number of games as the masters round robin, so it
-    # gets the same ceiling: 8 players is 28 pairings and 56 games, which cannot
-    # fit in 45 minutes if the games are slow.
-    timeout-minutes: 90
+    # gets the same ceiling: 8 players is 28 pairings and 56 games per ladder,
+    # and every ladder is played, so 224 games in the worst case.
+    timeout-minutes: 120
     steps:
       - name: Check out the default branch
         uses: actions/checkout@v4
@@ -36,6 +36,7 @@ jobs:
           fi
           python3 -m arena.league \
             --kind playoff \
+            --variant all \
             --endpoint "${ARENA_ENDPOINT}" \
             --limit 8 \
             --output result.json

@@ -95,14 +95,22 @@ jobs:
         if: steps.pr.outputs.skip == 'false'
         env:
           PR_AUTHOR: ${{ steps.pr.outputs.author }}
+        # A pull request may touch any subset of the four entry files, so every
+        # name is extracted and arena.daily plays the ones the diff contains.
         run: |
           set -euo pipefail
           mkdir -p /tmp/challenger
-          if git cat-file -e "$(cat head.sha):players/${PR_AUTHOR}/main.py" 2>/dev/null; then
-            git show "$(cat head.sha):players/${PR_AUTHOR}/main.py" > /tmp/challenger/main.py
-            echo "extracted players/${PR_AUTHOR}/main.py"
-          else
-            echo "this pull request does not contain players/${PR_AUTHOR}/main.py"
+          found=0
+          for entry in main big renju big_renju; do
+            path="players/${PR_AUTHOR}/${entry}.py"
+            if git cat-file -e "$(cat head.sha):${path}" 2>/dev/null; then
+              git show "$(cat head.sha):${path}" > "/tmp/challenger/${entry}.py"
+              echo "extracted ${path}"
+              found=1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "this pull request does not contain any entry file of ${PR_AUTHOR}"
           fi
 
       - name: Pull the sandbox image
@@ -123,7 +131,7 @@ jobs:
           set -euo pipefail
           python3 -m arena.daily \
             --author "${PR_AUTHOR}" \
-            --challenger /tmp/challenger/main.py \
+            --challenger-dir /tmp/challenger \
             --changed-files changed.txt \
             --commit "$(cat head.sha)" \
             --base-sha "$(cat base.sha)" \
@@ -202,32 +210,56 @@ jobs:
           script: |
             const fs = require('fs');
             const data = JSON.parse(fs.readFileSync('artifact/result.json', 'utf8'));
-            const result = Array.isArray(data) ? null : data;
-            if (!result || !result.pr_number) {
+            // One pull request may touch several entry files and so produce one
+            // match per board.
+            const results = Array.isArray(data) ? data : [data];
+            const prNumber = (results.find(r => r.pr_number) || {}).pr_number;
+            if (!prNumber) {
               core.info('not a pull-request match, nothing to comment on');
               return;
             }
-            // "infra" means nothing was scored because the sandbox itself failed;
-            // that is not the author's fault and must not read like a rejection.
-            const lines = result.status === 'ok'
-              ? [
+            const boards = {
+              main: '15x15',
+              big: '20x20',
+              renju: '15x15 renju',
+              big_renju: '20x20 renju',
+            };
+            const lines = [];
+            for (const result of results) {
+              lines.push(`### ${boards[result.variant] ?? result.variant}`, '');
+              // "infra" means nothing was scored because the sandbox itself
+              // failed; that is not the author's fault and must not read like a
+              // rejection.
+              if (result.status === 'ok' && result.games.length) {
+                lines.push(
                   `**${result.challenger}** vs **${result.opponent}**`,
                   ``,
                   `Score: \`${result.score}\` over ${result.games.length} game(s)`,
                   ``,
-                  '| # | Black | White | Winner | Reason | Moves |',
-                  '|---|-------|-------|--------|--------|-------|',
+                  '| # | Black | White | Winner | Reason | Stones |',
+                  '|---|-------|-------|--------|--------|--------|',
+                  // A game is its opening plus the moves the players chose; the
+                  // column counts both so a board is never reported short.
                   ...result.games.map((g, i) =>
-                    `| ${i + 1} | ${g.black} | ${g.white} | ${g.winner ?? 'draw'} | ${g.reason} | ${g.moves.length} |`
+                    `| ${i + 1} | ${g.black} | ${g.white} | ${g.winner ?? 'draw'} | ${g.reason} | ${(g.opening?.length ?? 0) + g.moves.length} |`
                   ),
-                ]
-              : result.status === 'infra'
-                ? ['This match was not scored:', '', ...result.errors.map(e => `- ${e}`)]
-                : ['This pull request cannot be accepted:', '', ...result.errors.map(e => `- ${e}`)];
+                );
+              } else if (result.status === 'ok') {
+                lines.push('No result was scored yet:', '');
+                lines.push(...result.warnings.map(w => `- ${w}`));
+              } else if (result.status === 'infra') {
+                lines.push('This match was not scored:', '');
+                lines.push(...result.errors.map(e => `- ${e}`));
+              } else {
+                lines.push('This entry cannot be accepted:', '');
+                lines.push(...result.errors.map(e => `- ${e}`));
+              }
+              lines.push('');
+            }
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: result.pr_number,
+              issue_number: prNumber,
               body: lines.join('\n'),
             });
 
@@ -238,19 +270,25 @@ jobs:
           script: |
             const fs = require('fs');
             const data = JSON.parse(fs.readFileSync('artifact/result.json', 'utf8'));
-            const result = Array.isArray(data) ? null : data;
-            if (!result || !result.pr_number) {
+            const results = Array.isArray(data) ? data : [data];
+            const prNumber = (results.find(r => r.pr_number) || {}).pr_number;
+            if (!prNumber) {
               core.info('not a pull-request match');
               return;
             }
-            if (result.status !== 'ok') {
-              core.info('result is not ok, leaving the pull request open');
+            // Every board the request touched has to be acceptable.  A variant
+            // with no opponent yet is "ok" with no games and does not block.
+            const blocking = results.filter(r => r.status !== 'ok');
+            if (blocking.length) {
+              core.info(
+                `leaving the pull request open: ${blocking.map(r => r.variant).join(', ')}`
+              );
               return;
             }
             await github.rest.pulls.merge({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              pull_number: result.pr_number,
+              pull_number: prNumber,
               merge_method: 'squash',
             });
-            core.info(`merged #${result.pr_number}`);
+            core.info(`merged #${prNumber}`);

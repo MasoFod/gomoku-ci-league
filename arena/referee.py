@@ -3,19 +3,26 @@
 The referee owns the board, the clocks and the verdict.  Players only ever see
 a stream of opponent moves on stdin and answer with their own move on stdout;
 neither player can read the other's source, so a match is a pure black box.
+
+The referee also places the opening (see :mod:`arena.openings`) before either
+side moves, and announces it to both, along with the board size and rule set
+the game is played under (see :mod:`arena.variants`).
 """
 
 from __future__ import annotations
 
 import queue
+import random
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 
+from arena import openings, variants
 from arena.board import BLACK, COLOR_NAMES, WHITE, Board, IllegalMove, opponent
 from arena.protocol import (
     FIRST_MOVE,
+    FORBIDDEN_REASONS,
     MAX_OUTPUT_BYTES,
     PLAYER_TIME_MS,
     REASON_CRASH,
@@ -28,6 +35,7 @@ from arena.protocol import (
     STARTUP_TIMEOUT_MS,
     STEP_TIMEOUT_MS,
     move_line,
+    opening_line,
     parse_move,
     start_line,
 )
@@ -144,6 +152,10 @@ class GameResult:
     white: str
     winner: str | None  # "black" / "white" / None for a draw
     reason: str
+    variant: str = variants.DEFAULT_VARIANT
+    # Stones the referee placed before either side moved.  ``moves`` holds only
+    # what the players chose, so a complete replay is ``opening + moves``.
+    opening: list[Move] = field(default_factory=list)
     moves: list[Move] = field(default_factory=list)
     duration_ms: int = 0
 
@@ -161,17 +173,37 @@ class GameResult:
             "white": self.white,
             "winner": self.winner,
             "reason": self.reason,
+            "variant": self.variant,
             "duration_ms": self.duration_ms,
+            "opening": [m.to_dict() for m in self.opening],
             "moves": [m.to_dict() for m in self.moves],
         }
 
 
 def play_game(
-    black: PlayerSource, white: PlayerSource, sandbox: Sandbox
+    black: PlayerSource,
+    white: PlayerSource,
+    sandbox: Sandbox,
+    opening: tuple[tuple[int, int], ...] = (),
+    variant: variants.Variant | None = None,
 ) -> GameResult:
-    """Play a single game and return its verdict.  Never raises on player faults."""
+    """Play a single game and return its verdict.  Never raises on player faults.
+
+    ``opening`` are the stones the referee places before either side moves (see
+    :mod:`arena.openings`).  Both players are told the same position in one
+    line, so neither has to infer what is already on the board.  ``variant``
+    selects the board size and rule set; it defaults to 15x15 free-style.
+    """
+    rules = variant or variants.get(variants.DEFAULT_VARIANT)
+    openings.validate(opening, rules.size)
     started = time.monotonic()
-    board = Board()
+    board = Board(rules.size, rules.renju)
+    opening_moves = [
+        Move(BLACK if index % 2 == 0 else WHITE, x, y)
+        for index, (x, y) in enumerate(opening)
+    ]
+    for move in opening_moves:
+        board.place(move.x, move.y, move.color)
     moves: list[Move] = []
     channels: dict[int, _Channel] = {
         BLACK: _Channel(sandbox.spawn(black)),
@@ -181,9 +213,25 @@ def play_game(
     # clock would make the verdict depend on whose turn it happened to be.
     bank = {BLACK: PLAYER_TIME_MS / 1000.0, WHITE: PLAYER_TIME_MS / 1000.0}
 
+    def finish(winner: str | None, reason: str) -> GameResult:
+        return _verdict(
+            black,
+            white,
+            winner,
+            moves,
+            reason,
+            started,
+            opening_moves,
+            rules.key,
+        )
+
     try:
         for color in (BLACK, WHITE):
-            channels[color].send(start_line(COLOR_NAMES[color]))
+            channel = channels[color]
+            if not channel.send(
+                start_line(COLOR_NAMES[color], rules.size, rules.renju)
+            ) or not channel.send(opening_line(opening)):
+                return finish(COLOR_NAMES[opponent(color)], REASON_CRASH)
 
         turn = BLACK
         last = FIRST_MOVE
@@ -191,13 +239,9 @@ def play_game(
         while True:
             channel = channels[turn]
             if bank[turn] <= 0:
-                return _verdict(
-                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_TIMEOUT, started
-                )
+                return finish(COLOR_NAMES[opponent(turn)], REASON_TIMEOUT)
             if not channel.send(last):
-                return _verdict(
-                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_CRASH, started
-                )
+                return finish(COLOR_NAMES[opponent(turn)], REASON_CRASH)
 
             startup = not opened[turn]
             window_ms = STARTUP_TIMEOUT_MS if startup else STEP_TIMEOUT_MS
@@ -211,40 +255,33 @@ def play_game(
                     # The wide first-move window also absorbs container boot.  A
                     # miss here cannot be attributed to the program, so the game
                     # is replayed rather than scored.
-                    return _verdict(black, white, None, moves, REASON_INFRA, started)
-                return _verdict(
-                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_TIMEOUT, started
-                )
+                    return finish(None, REASON_INFRA)
+                return finish(COLOR_NAMES[opponent(turn)], REASON_TIMEOUT)
             if raw is _OVERLONG:
-                return _verdict(
-                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_PROTOCOL, started
-                )
+                return finish(COLOR_NAMES[opponent(turn)], REASON_PROTOCOL)
             if raw is _EOF:
-                return _verdict(
-                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_CRASH, started
-                )
+                return finish(COLOR_NAMES[opponent(turn)], REASON_CRASH)
 
             parsed = parse_move(raw)  # type: ignore[arg-type]
             if parsed is None:
-                return _verdict(
-                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_PROTOCOL, started
-                )
+                return finish(COLOR_NAMES[opponent(turn)], REASON_PROTOCOL)
 
             x, y = parsed
             try:
                 board.place(x, y, turn)
             except IllegalMove:
-                return _verdict(
-                    black, white, COLOR_NAMES[opponent(turn)], moves, REASON_ILLEGAL, started
-                )
+                return finish(COLOR_NAMES[opponent(turn)], REASON_ILLEGAL)
 
             moves.append(Move(turn, x, y))
             if board.wins(x, y):
-                return _verdict(
-                    black, white, COLOR_NAMES[turn], moves, REASON_FIVE, started
-                )
+                return finish(COLOR_NAMES[turn], REASON_FIVE)
+            # Renju only: a five has already been given its chance above, so a
+            # stone that is still forbidden loses for the player who placed it.
+            forbidden = board.forbidden(x, y)
+            if forbidden is not None:
+                return finish(COLOR_NAMES[opponent(turn)], FORBIDDEN_REASONS[forbidden])
             if board.full():
-                return _verdict(black, white, None, moves, REASON_DRAW, started)
+                return finish(None, REASON_DRAW)
 
             last = move_line(x, y)
             turn = opponent(turn)
@@ -265,34 +302,50 @@ def _verdict(
     moves: list[Move],
     reason: str,
     started: float,
+    opening: list[Move],
+    variant: str,
 ) -> GameResult:
     return GameResult(
         black=black.label,
         white=white.label,
         winner=winner,
         reason=reason,
+        variant=variant,
+        opening=list(opening),
         moves=list(moves),
         duration_ms=int((time.monotonic() - started) * 1000),
     )
 
 
 def play_series(
-    challenger: PlayerSource, opponent_: PlayerSource, sandbox: Sandbox, games: int = 2
+    challenger: PlayerSource,
+    opponent_: PlayerSource,
+    sandbox: Sandbox,
+    games: int = 2,
+    rng: random.Random | None = None,
+    variant: variants.Variant | None = None,
 ) -> list[GameResult]:
     """Play ``games`` games alternating colours so neither side keeps first move.
 
-    A game lost to a sandbox that never came up is replayed once.  Kept in the
-    list even if the replay fails too: dropping it would shift the colours of
-    every later game.
+    Consecutive games share one opening while the colours swap, so each drawn
+    position is faced once from each side and whatever edge it carries lands on
+    both players.  ``rng`` only fixes the draw; pass one to replay a series.
+
+    A game lost to a sandbox that never came up is replayed once, from the same
+    opening.  Kept in the list even if the replay fails too: dropping it would
+    shift the colours of every later game.
     """
+    rules = variant or variants.get(variants.DEFAULT_VARIANT)
     results: list[GameResult] = []
+    positions = openings.plan(games, rules.size, rng)
     for index in range(games):
         first, second = (
             (challenger, opponent_) if index % 2 == 0 else (opponent_, challenger)
         )
-        result = play_game(first, second, sandbox)
+        opening = positions[index]
+        result = play_game(first, second, sandbox, opening=opening, variant=rules)
         if result.reason == REASON_INFRA:
-            result = play_game(first, second, sandbox)
+            result = play_game(first, second, sandbox, opening=opening, variant=rules)
         results.append(result)
     return results
 

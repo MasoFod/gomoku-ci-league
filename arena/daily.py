@@ -1,12 +1,15 @@
-"""Daily match: validate a pull request, pick an opponent, play ten games.
+"""Daily match: validate a pull request, pick opponents, play every entry.
 
 This entry point runs inside the pull-request job, which has no secrets.  It
 never checks out the pull request head into the working tree; the challenger's
-code is read from a single file path handed in by the workflow, and the trusted
+programs are read from a directory handed in by the workflow, and the trusted
 referee plus the opponent pool always come from the base revision.
 
+A pull request may touch any subset of the four entry files, so it may produce
+one match per variant.  Each match is scored in its own rating pool.
+
     python -m arena.daily --author alice \
-        --challenger /tmp/challenger/main.py --changed-files changed.txt \
+        --challenger-dir /tmp/challenger --changed-files changed.txt \
         --commit "$GITHUB_SHA" --endpoint https://league.example.com \
         --output result.json
 """
@@ -21,15 +24,17 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arena.board import COLOR_NAMES, BLACK
 from arena.protocol import INFRA_MESSAGE
 from arena.referee import has_infrastructure_failure, play_series, summarise
 from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox
-from arena.validate import entry_path, validate
+from arena.validate import entry_path, entry_variants, validate
+from arena.variants import DEFAULT_VARIANT, VARIANTS, Variant
 
 SCHEMA_VERSION = 1
 # A submission is a whole series, not a single game: ten games keep a lucky
-# opening or one bad time-out from deciding a rating.
+# opening or one bad time-out from deciding a rating.  Ten games between two
+# deterministic programs would otherwise be one board repeated five times each
+# way, so the referee supplies the openings (see arena.referee.play_series).
 DEFAULT_GAMES = 10
 RATINGS_TIMEOUT_S = 20
 # Mirrors server.elo.DEFAULT_RATING.  The two trees are deployed separately, so
@@ -37,15 +42,15 @@ RATINGS_TIMEOUT_S = 20
 DEFAULT_RATING = 1500.0
 
 
-def load_roster(root: Path) -> list[str]:
-    """Every directory under players/ that ships a main.py is a registered player."""
+def load_roster(root: Path, variant: Variant) -> list[str]:
+    """Every directory shipping this variant's entry file is a player of it."""
     base = root / "players"
     if not base.is_dir():
         return []
     return sorted(
         child.name
         for child in base.iterdir()
-        if child.is_dir() and (child / "main.py").is_file()
+        if child.is_dir() and (child / variant.entry).is_file()
     )
 
 
@@ -54,18 +59,21 @@ def match_seed(pr_number: int, commit: str) -> str:
 
     Keyed on the pull request, not the commit: with a commit-keyed seed a player
     could push repeatedly and get a fresh opponent each time, effectively
-    choosing who to play.  One PR therefore faces exactly one opponent.
+    choosing who to play.  One PR therefore faces exactly one opponent per
+    variant.
     """
     return f"pr:{pr_number}" if pr_number else f"commit:{commit}"
 
 
-def fetch_ratings(endpoint: str, timeout_s: float = RATINGS_TIMEOUT_S) -> dict[str, float]:
-    """Current Elo table from the league server, keyed by lower-cased login.
+def fetch_ratings(
+    endpoint: str, variant: Variant, timeout_s: float = RATINGS_TIMEOUT_S
+) -> dict[str, float]:
+    """Current Elo table for one variant, keyed by lower-cased login.
 
     An empty mapping means "no usable ratings": the match still has to happen,
     and a missing table only costs the draw its shape.
     """
-    url = f"{endpoint.rstrip('/')}/api/rankings?limit=500"
+    url = f"{endpoint.rstrip('/')}/api/rankings?limit=500&variant={variant.key}"
     try:
         with urllib.request.urlopen(url, timeout=timeout_s) as response:
             data = json.load(response)
@@ -135,17 +143,19 @@ def build_payload(
     errors: list[str],
     warnings: list[str],
     status: str,
+    variant: Variant,
 ) -> dict:
     return {
         "schema": SCHEMA_VERSION,
         "kind": "daily",
+        "variant": variant.key,
         "status": status,
-        "match_key": f"{commit}:{author}:{opponent or 'none'}",
+        "match_key": f"{commit}:{author}:{opponent or 'none'}:{variant.key}",
         "challenger": author,
         "opponent": opponent,
         "commit": commit,
         "base_sha": base_sha,
-        "first_color": COLOR_NAMES[BLACK],
+        "first_color": "black",
         "score": score,
         "games": games,
         "errors": errors,
@@ -154,32 +164,57 @@ def build_payload(
     }
 
 
+def read_submitted(directory: Path) -> dict[str, str]:
+    """Entry files the pull request shipped, keyed by variant."""
+    submitted: dict[str, str] = {}
+    for variant in VARIANTS.values():
+        path = directory / variant.entry
+        if path.is_file():
+            submitted[variant.key] = path.read_text("utf-8")
+    return submitted
+
+
 def run(args: argparse.Namespace) -> int:
     relatives = [
         line.strip()
         for line in args.changed_files.read_text("utf-8").splitlines()
         if line.strip()
     ]
-
-    entry = entry_path(args.author)
-    submitted = args.challenger.read_text("utf-8") if args.challenger.is_file() else None
-    overrides = {entry: submitted} if submitted is not None else {}
+    submitted = read_submitted(args.challenger_dir)
+    overrides = {
+        entry_path(args.author, variant): submitted[variant.key]
+        for variant in VARIANTS.values()
+        if variant.key in submitted
+    }
     warnings, errors = validate(args.root, args.author, relatives, overrides=overrides)
 
-    touches_entry = any(rel.lower() == entry.lower() for rel in relatives)
-    if touches_entry and submitted is None:
-        errors.append(f"{entry}: the submitted program could not be read")
+    targets = entry_variants(relatives, args.author)
+    for variant in targets:
+        if variant.key not in submitted:
+            errors.append(f"{entry_path(args.author, variant)}: the submitted program could not be read")
 
-    def emit(payload: dict, code: int) -> int:
-        payload["pr_number"] = args.pr_number
+    payloads: list[dict] = []
+
+    def emit() -> int:
         args.output.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", "utf-8"
+            json.dumps(payloads, indent=2, ensure_ascii=False) + "\n", "utf-8"
         )
-        print(json.dumps({k: payload[k] for k in ("status", "score", "errors")}))
-        return code
+        for payload in payloads:
+            print(
+                json.dumps(
+                    {
+                        "variant": payload["variant"],
+                        "status": payload["status"],
+                        "score": payload["score"],
+                        "errors": payload["errors"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return 0 if all(payload["status"] != "rejected" for payload in payloads) else 1
 
     if errors:
-        return emit(
+        payloads.append(
             build_payload(
                 author=args.author,
                 commit=args.commit,
@@ -190,13 +225,33 @@ def run(args: argparse.Namespace) -> int:
                 errors=errors,
                 warnings=warnings,
                 status="rejected",
-            ),
-            1,
+                variant=targets[0] if targets else VARIANTS[DEFAULT_VARIANT],
+            )
         )
+        return emit()
 
-    roster = load_roster(args.root)
     seed = match_seed(args.pr_number, args.commit)
-    ratings = fetch_ratings(args.endpoint) if args.endpoint else {}
+    with Sandbox(mode=args.sandbox, image=args.image) as sandbox:
+        for variant in targets:
+            payloads.append(
+                play_variant(args, variant, submitted, sandbox, seed, warnings)
+            )
+
+    return emit()
+
+
+def play_variant(
+    args: argparse.Namespace,
+    variant: Variant,
+    submitted: dict[str, str],
+    sandbox: Sandbox,
+    seed: str,
+    inherited_warnings: list[str],
+) -> dict:
+    """Play one variant of this pull request and return its match payload."""
+    warnings = list(inherited_warnings)
+    roster = load_roster(args.root, variant)
+    ratings = fetch_ratings(args.endpoint, variant) if args.endpoint else {}
     if args.endpoint and not ratings:
         warnings.append(
             "no ratings were available, so the opponent was drawn uniformly "
@@ -204,63 +259,74 @@ def run(args: argparse.Namespace) -> int:
         )
     opponent = pick_opponent(roster, args.author, seed, ratings)
     if opponent is None:
-        errors.append(
-            "no registered opponent available: the base branch must list at least "
-            f"one player besides {args.author}"
+        # A brand-new variant has nobody to play yet.  Refusing the pull request
+        # would mean the first player can never open the ladder, so the entry is
+        # accepted and simply carries no result: the server refuses to score a
+        # match with no games.
+        warnings.append(
+            f"no registered opponent yet in {variant.label}: the entry is merged "
+            "and takes part from the next match on"
         )
-        return emit(
-            build_payload(
-                author=args.author,
-                commit=args.commit,
-                base_sha=args.base_sha,
-                opponent=None,
-                score=0.0,
-                games=[],
-                errors=errors,
-                warnings=warnings,
-                status="rejected",
-            ),
-            1,
+        print(f"{variant.key}: no opponent available, nothing to play", file=sys.stderr)
+        return build_payload(
+            author=args.author,
+            commit=args.commit,
+            base_sha=args.base_sha,
+            opponent=None,
+            score=0.0,
+            games=[],
+            errors=[],
+            warnings=warnings,
+            status="ok",
+            variant=variant,
         )
 
-    assert submitted is not None
-    challenger = PlayerSource(args.author, submitted)
-    rival = PlayerSource(opponent, (args.root / "players" / opponent / "main.py").read_text("utf-8"))
-
-    with Sandbox(mode=args.sandbox, image=args.image) as sandbox:
-        results = play_series(challenger, rival, sandbox, games=max(1, args.games))
+    challenger = PlayerSource(args.author, submitted[variant.key])
+    rival = PlayerSource(
+        opponent, (args.root / "players" / opponent / variant.entry).read_text("utf-8")
+    )
+    results = play_series(
+        challenger, rival, sandbox, games=max(1, args.games), variant=variant
+    )
 
     score, wins, losses = summarise(results)
     draws = len(results) - wins - losses
-    print(f"{args.author} vs {opponent}: {score:.1f}/{len(results)} (W{wins} D{draws} L{losses})")
+    print(
+        f"{variant.key}: {args.author} vs {opponent}: "
+        f"{score:.1f}/{len(results)} (W{wins} D{draws} L{losses})"
+    )
 
     # A game that never started is not a result.  Recording it with status "ok"
     # would move both ratings on the strength of a slow runner.
     infra = has_infrastructure_failure(results)
+    errors: list[str] = []
     if infra:
         errors.append(INFRA_MESSAGE)
         print(INFRA_MESSAGE, file=sys.stderr)
 
-    return emit(
-        build_payload(
-            author=args.author,
-            commit=args.commit,
-            base_sha=args.base_sha,
-            opponent=opponent,
-            score=score,
-            games=[result.to_dict() for result in results],
-            errors=errors,
-            warnings=warnings,
-            status="infra" if infra else "ok",
-        ),
-        0,
+    return build_payload(
+        author=args.author,
+        commit=args.commit,
+        base_sha=args.base_sha,
+        opponent=opponent,
+        score=score,
+        games=[result.to_dict() for result in results],
+        errors=errors,
+        warnings=warnings,
+        status="infra" if infra else "ok",
+        variant=variant,
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="arena.daily", description=__doc__)
     parser.add_argument("--author", required=True)
-    parser.add_argument("--challenger", type=Path, required=True)
+    parser.add_argument(
+        "--challenger-dir",
+        type=Path,
+        required=True,
+        help="directory holding the entry files extracted from the pull request",
+    )
     parser.add_argument("--changed-files", type=Path, required=True)
     parser.add_argument("--commit", default="", help="head commit SHA")
     parser.add_argument("--base-sha", default="", help="base commit SHA")

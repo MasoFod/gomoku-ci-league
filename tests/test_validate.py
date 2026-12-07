@@ -24,6 +24,29 @@ class ValidateTests(unittest.TestCase):
         warnings, errors = validate.validate(self.root, "alice", [rel])
         self.assertEqual(errors, [])
 
+    def test_accepts_any_subset_of_the_entry_files(self):
+        for entry in ("big", "renju", "big_renju"):
+            rel = self.write(f"players/alice/{entry}.py", "import sys\n")
+            warnings, errors = validate.validate(self.root, "alice", [rel])
+            self.assertEqual(errors, [], entry)
+
+    def test_accepts_several_entries_in_one_pull_request(self):
+        relatives = [
+            self.write("players/alice/main.py", "import sys\n"),
+            self.write("players/alice/renju.py", "import sys\n"),
+        ]
+        _, errors = validate.validate(self.root, "alice", relatives)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [variant.key for variant in validate.entry_variants(relatives, "alice")],
+            ["main", "renju"],
+        )
+
+    def test_rejects_a_pull_request_with_no_entry_file(self):
+        rel = self.write("players/alice/notes.txt", "hello\n")
+        _, errors = validate.validate(self.root, "alice", [rel])
+        self.assertTrue(any("at least one of" in e for e in errors))
+
     def test_rejects_foreign_directory(self):
         rel = self.write("players/bob/main.py", "print(1)\n")
         _, errors = validate.validate(self.root, "alice", [rel])

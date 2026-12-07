@@ -5,7 +5,10 @@ byte content and the parsed AST.  It runs in an unprivileged job, so a bug here
 costs a bad merge, not a leaked secret.
 
     python -m arena.validate --author alice --changed-files changed.txt
-    python -m arena.validate --author alice --file players/alice/main.py
+    python -m arena.validate --author alice --file players/alice/big.py
+
+A player directory may hold one entry file per variant -- ``main.py``,
+``big.py``, ``renju.py`` and ``big_renju.py`` -- of which any subset is allowed.
 """
 
 from __future__ import annotations
@@ -15,6 +18,8 @@ import ast
 import json
 import sys
 from pathlib import Path, PurePosixPath
+
+from arena.variants import ENTRIES, VARIANTS, Variant
 
 MAX_BYTES = 64 * 1024
 ROOT = "players"
@@ -30,7 +35,9 @@ def _ensure_layout(relative: str, author: str) -> None:
     if path.is_absolute() or ".." in path.parts:
         raise Rejection(f"{relative}: path traversal is not allowed")
     if len(path.parts) != 3:
-        raise Rejection(f"{relative}: expected {ROOT}/<you>/{ENTRY} and nothing else")
+        raise Rejection(
+            f"{relative}: expected {ROOT}/<you>/<entry>.py and nothing else"
+        )
     if path.parts[0] != ROOT:
         raise Rejection(f"{relative}: players are only accepted under {ROOT}/")
     if path.parts[1] != author:
@@ -39,8 +46,10 @@ def _ensure_layout(relative: str, author: str) -> None:
         raise Rejection(
             f"{relative}: directory must be exactly your GitHub login ({author})"
         )
-    if path.parts[2] != ENTRY:
-        raise Rejection(f"{relative}: the only accepted file name is {ENTRY}")
+    if path.parts[2].lower() not in {entry.lower() for entry in ENTRIES}:
+        raise Rejection(
+            f"{relative}: the accepted file names are {', '.join(ENTRIES)}"
+        )
 
 
 # Static deny-lists.  These are noise reduction, not a security boundary: the
@@ -179,8 +188,23 @@ def check_file(absolute: Path, relative: str, author: str) -> list[str]:
     return check_source(relative, source, author)
 
 
-def entry_path(author: str) -> str:
-    return f"{ROOT}/{author}/{ENTRY}"
+def entry_path(author: str, variant: Variant | None = None) -> str:
+    entry = variant.entry if variant is not None else ENTRY
+    return f"{ROOT}/{author}/{entry}"
+
+
+def entry_variants(relatives: list[str], author: str) -> list[Variant]:
+    """Variants whose entry file this pull request touches, in registry order.
+
+    Compared case-insensitively because the path arrives from git on a case
+    preserving filesystem while the login comes from the API.
+    """
+    wanted = {
+        f"{ROOT}/{author}/{variant.entry}".lower(): variant
+        for variant in VARIANTS.values()
+    }
+    touched = {wanted[rel.lower()] for rel in relatives if rel.lower() in wanted}
+    return [variant for variant in VARIANTS.values() if variant in touched]
 
 
 def validate(
@@ -202,9 +226,9 @@ def validate(
     if not relatives:
         return warnings, ["no files changed"]
 
-    wanted = entry_path(author).lower()
-    if not any(PurePosixPath(r).as_posix().lower() == wanted for r in relatives):
-        errors.append(f"the pull request must contain {entry_path(author)}")
+    if not entry_variants(relatives, author):
+        accepted = ", ".join(f"{ROOT}/{author}/{entry}" for entry in ENTRIES)
+        errors.append(f"the pull request must contain at least one of: {accepted}")
 
     for relative in relatives:
         try:

@@ -1,4 +1,3 @@
-import argparse
 import contextlib
 import io
 import json
@@ -6,27 +5,33 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from arena import variants
 from arena.daily import DEFAULT_GAMES, fetch_ratings, load_roster, main, pick_opponent
 
 # Deliberately inline: the test suite must not depend on which players happen to
-# be registered in the repository.
+# be registered in the repository.  It plays the corner, which no opening in the
+# book touches, so the fixture never loses to a stone it was not told about.
 SAMPLE_BOT = (
     "import sys\n"
-    "sys.stdin.readline()\n"
+    "sys.stdin.readline()  # start\n"
+    "sys.stdin.readline()  # opening\n"
     "for _ in sys.stdin:\n"
-    "    sys.stdout.write('7 7' + chr(10))\n"
+    "    sys.stdout.write('0 0' + chr(10))\n"
     "    sys.stdout.flush()\n"
 )
+
+MAIN = variants.get("main")
+BIG = variants.get("big")
 
 
 class DailyTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        (self.root / "players" / "example-bot").mkdir(parents=True)
-        (self.root / "players" / "example-bot" / "main.py").write_text(SAMPLE_BOT, "utf-8")
-        (self.root / "players" / "alice").mkdir(parents=True)
-        (self.root / "players" / "alice" / "main.py").write_text(SAMPLE_BOT, "utf-8")
+        self.incoming = self.root / "incoming"
+        for login in ("alice", "example-bot"):
+            self.write(f"players/{login}/main.py", SAMPLE_BOT)
+        self.write("incoming/main.py", SAMPLE_BOT)
         self.changed = self.root / "changed.txt"
         self.changed.write_text("players/alice/main.py\n", "utf-8")
         self.output = self.root / "result.json"
@@ -34,11 +39,16 @@ class DailyTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def invoke(self, sandbox="local", challenger=None):
+    def write(self, relative: str, body: str) -> None:
+        target = self.root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, "utf-8")
+
+    def invoke(self, challenger_dir=None, sandbox="local"):
         return main(
             [
                 "--author", "alice",
-                "--challenger", str(challenger or self.root / "players" / "alice" / "main.py"),
+                "--challenger-dir", str(challenger_dir or self.incoming),
                 "--changed-files", str(self.changed),
                 "--commit", "abc123",
                 "--root", str(self.root),
@@ -47,22 +57,28 @@ class DailyTests(unittest.TestCase):
             ]
         )
 
-    def payload(self):
+    def payloads(self):
         return json.loads(self.output.read_text("utf-8"))
 
     def test_roster_and_deterministic_pick(self):
-        roster = load_roster(self.root)
+        roster = load_roster(self.root, MAIN)
         self.assertEqual(roster, ["alice", "example-bot"])
         first = pick_opponent(roster, "alice", "abc123")
         self.assertEqual(first, "example-bot")
         self.assertEqual(first, pick_opponent(roster, "alice", "abc123"))
 
+    def test_the_roster_is_per_variant(self):
+        self.write("players/carol/big.py", SAMPLE_BOT)
+        self.assertEqual(load_roster(self.root, BIG), ["carol"])
+        self.assertEqual(load_roster(self.root, MAIN), ["alice", "example-bot"])
+
     def test_daily_match_produces_ok_result(self):
         with contextlib.redirect_stdout(io.StringIO()):
             code = self.invoke()
         self.assertEqual(code, 0)
-        payload = self.payload()
+        payload = self.payloads()[0]
         self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["variant"], "main")
         self.assertEqual(payload["challenger"], "alice")
         self.assertEqual(payload["opponent"], "example-bot")
         self.assertEqual(len(payload["games"]), DEFAULT_GAMES)
@@ -70,6 +86,40 @@ class DailyTests(unittest.TestCase):
         self.assertGreaterEqual(payload["score"], 0.0)
         self.assertLessEqual(payload["score"], float(DEFAULT_GAMES))
         self.assertEqual(payload["score"] * 2, int(payload["score"] * 2))
+
+    def test_each_touched_entry_gets_its_own_match(self):
+        for login in ("alice", "example-bot"):
+            self.write(f"players/{login}/big.py", SAMPLE_BOT)
+        self.write("incoming/big.py", SAMPLE_BOT)
+        self.changed.write_text("players/alice/main.py\nplayers/alice/big.py\n", "utf-8")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.invoke()
+        self.assertEqual(code, 0)
+        payloads = self.payloads()
+        self.assertEqual({payload["variant"] for payload in payloads}, {"main", "big"})
+        for payload in payloads:
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(len(payload["games"]), DEFAULT_GAMES)
+            self.assertIn(payload["variant"], payload["match_key"])
+            self.assertTrue(
+                all(game["variant"] == payload["variant"] for game in payload["games"])
+            )
+
+    def test_a_variant_without_an_opponent_is_merged_unplayed(self):
+        self.write("incoming/big.py", SAMPLE_BOT)
+        self.write("players/alice/big.py", SAMPLE_BOT)
+        self.changed.write_text("players/alice/big.py\n", "utf-8")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.invoke()
+        self.assertEqual(code, 0)
+        payload = self.payloads()[0]
+        self.assertEqual(payload["variant"], "big")
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["games"], [])
+        self.assertIsNone(payload["opponent"])
+        self.assertTrue(any("no registered opponent" in w for w in payload["warnings"]))
 
     def test_one_pr_keeps_the_same_opponent_across_commits(self):
         from arena.daily import match_seed
@@ -116,7 +166,9 @@ class DailyTests(unittest.TestCase):
         self.assertIsNone(pick_opponent(["alice"], "alice", "u0", {"alice": 1600.0}))
 
     def test_unreachable_endpoint_yields_no_ratings(self):
-        self.assertEqual(fetch_ratings("http://127.0.0.1:1", timeout_s=2), {})
+        self.assertEqual(
+            fetch_ratings("http://127.0.0.1:1", MAIN, timeout_s=2), {}
+        )
 
     def test_ratings_are_read_from_the_rankings_endpoint(self):
         import http.server
@@ -128,9 +180,11 @@ class DailyTests(unittest.TestCase):
                 {"login": "bob", "rating": 1490},
             ]
         }
+        requested = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802 - stdlib callback name
+                requested.append(self.path)
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -144,38 +198,40 @@ class DailyTests(unittest.TestCase):
         server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            ratings = fetch_ratings(f"http://127.0.0.1:{server.server_port}")
+            ratings = fetch_ratings(f"http://127.0.0.1:{server.server_port}", BIG)
         finally:
             server.shutdown()
             server.server_close()
 
         self.assertEqual(ratings, {"alice": 1610.5, "bob": 1490.0})
+        # The ladder is part of the query: ratings from one board must never be
+        # used to shape the draw on another.
+        self.assertIn("variant=big", requested[0])
 
     def test_new_player_absent_from_base_is_accepted(self):
         import shutil
 
         shutil.rmtree(self.root / "players" / "alice")
-        incoming = self.root / "incoming" / "main.py"
-        incoming.parent.mkdir()
-        incoming.write_text(SAMPLE_BOT, "utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
-            code = self.invoke(challenger=incoming)
+            code = self.invoke()
         self.assertEqual(code, 0)
-        self.assertEqual(self.payload()["status"], "ok")
+        self.assertEqual(self.payloads()[0]["status"], "ok")
 
     def test_missing_submitted_file_is_rejected(self):
-        (self.root / "players" / "alice" / "main.py").unlink()
+        (self.incoming / "main.py").unlink()
         with contextlib.redirect_stdout(io.StringIO()):
             code = self.invoke()
         self.assertEqual(code, 1)
-        self.assertTrue(any("could not be read" in e for e in self.payload()["errors"]))
+        self.assertTrue(
+            any("could not be read" in e for e in self.payloads()[0]["errors"])
+        )
 
     def test_rejected_pr_skips_the_match(self):
         self.changed.write_text("players/alice/helper.py\n", "utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             code = self.invoke()
         self.assertEqual(code, 1)
-        payload = self.payload()
+        payload = self.payloads()[0]
         self.assertEqual(payload["status"], "rejected")
         self.assertEqual(payload["games"], [])
         self.assertTrue(payload["errors"])

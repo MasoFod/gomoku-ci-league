@@ -4,9 +4,15 @@ Copy this directory to ``players/<your-github-login>/`` and start editing.
 Only the Python 3 standard library is available, the program runs inside a
 container with no network, and a fresh process is started for every game.
 
-Protocol recap: read ``start <colour>`` once, then loop over opponent moves,
-writing your own move one line at a time.  ``-1 -1`` means the board is empty
-and you move first.
+Protocol recap: read ``start <colour> <size> <free|renju>`` once, then one
+``opening`` line listing the stones the referee has already placed (it may be
+empty), then loop over opponent moves, writing your own move one line at a time.
+``-1 -1`` means you are to move and no move of the opponent's is unseen.
+
+This bot reads the board size from ``start`` but plays the same way on every
+board.  Under ``renju`` black must also avoid forbidden moves -- six in a row, a
+second four, a second open three -- or lose on the spot; see the referee's rules
+and ``players/MasoFod`` for a bot that checks them.
 """
 
 import sys
@@ -63,11 +69,43 @@ def best_move(mine, theirs):
     return max(empty, key=lambda p: attack(*p) * 2 + defend(*p))
 
 
+def read_opening(colour, mine, theirs):
+    """Sort the opening stones into ours and theirs.
+
+    The line is ``opening x1 y1 x2 y2 ...`` in move order and black moves
+    first, so stone ``i`` belongs to black when ``i`` is even.  Nothing is sent
+    when the referee starts from an empty board.
+    """
+    parts = read_line()
+    if parts is None or not parts or parts[0] != "opening":
+        return False
+    try:
+        numbers = [int(value) for value in parts[1:]]
+    except ValueError:
+        return False
+    for index in range(0, len(numbers) - 1, 2):
+        stone = (numbers[index], numbers[index + 1])
+        black_stone = (index // 2) % 2 == 0
+        if black_stone == (colour == "black"):
+            mine.add(stone)
+        else:
+            theirs.add(stone)
+    return True
+
+
 def main():
     first = read_line()
-    if not first or first[0] != "start":
+    if not first or len(first) != 4 or first[0] != "start":
         return
+    global SIZE
+    try:
+        SIZE = int(first[2])
+    except ValueError:
+        return
+    colour = first[1]
     mine, theirs = set(), set()
+    if not read_opening(colour, mine, theirs):
+        return
     while True:
         parts = read_line()
         if parts is None:

@@ -11,7 +11,8 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Four ladders, 28 pairings and 56 games each with a full roster of eight.
+    timeout-minutes: 120
     steps:
       - name: Check out the default branch
         uses: actions/checkout@v4
@@ -31,6 +32,7 @@ jobs:
           fi
           python3 -m arena.league \
             --kind masters \
+            --variant all \
             --endpoint "${ARENA_ENDPOINT}" \
             --limit 8 \
             --output result.json

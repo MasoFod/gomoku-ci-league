@@ -2,14 +2,30 @@
 
 Transport: UTF-8, line-oriented, over stdin/stdout.  One exchange per turn.
 
-    judge -> player    start <black|white>     sent once, immediately after launch
-    judge -> player    -1 -1                   you move first (empty board for you)
+    judge -> player    start <black|white> <size> <free|renju>
+                                               sent once, immediately after launch
+    judge -> player    opening <x y> ...       stones already on the board, in
+                                               move order, black first; the word
+                                               alone when there are none
+    judge -> player    -1 -1                   you are to move and none of the
+                                               opponent's moves is unseen
     judge -> player    <x> <y>                 opponent's most recent move
     player -> judge    <x> <y>                 your move, 0-indexed, within 0..14
     judge -> player    EOF                     game over, exit with status 0
 
-Rules: 15x15, black moves first, five or more in a row wins, no forbidden
-moves, a full board is a draw.
+Rules.  The board is 15x15 or 20x20 and black moves first; a full board with no
+winner is a draw.
+
+* ``free``: five *or more* in a row wins for either colour; nothing is forbidden.
+* ``renju``: black wins with exactly five and loses on a forbidden move -- six or
+  more in a row, a second four, or a second open three.  White wins with five or
+  more, an overline included.
+
+Every game begins from a short opening that the referee places itself, so that
+two deterministic programs do not replay the same board ten times.  The stones
+are announced in one ``opening`` line right after ``start``; colours follow move
+order, because the opening is a prefix of the game.  Both players know the same
+position before either of them is asked to move.
 
 A player loses immediately when it:
 
@@ -58,14 +74,36 @@ INFRA_MESSAGE = (
 )
 REASON_FIVE = "five_in_a_row"
 REASON_DRAW = "board_full"
+# Renju only: black broke a restriction and loses on the spot.  The three kinds
+# are kept apart because the pull request comment is where a player learns which
+# rule it walked into.
+REASON_OVERLINE = "forbidden_overline"
+REASON_DOUBLE_FOUR = "forbidden_double_four"
+REASON_DOUBLE_THREE = "forbidden_double_three"
+FORBIDDEN_REASONS = {
+    "overline": REASON_OVERLINE,
+    "double_four": REASON_DOUBLE_FOUR,
+    "double_three": REASON_DOUBLE_THREE,
+}
 
 
-def start_line(color_name: str) -> str:
-    return f"start {color_name}"
+def start_line(color_name: str, size: int = 15, renju: bool = False) -> str:
+    """`start black 15 free` -- colour, board size and rule set in one line."""
+    return f"start {color_name} {size} {'renju' if renju else 'free'}"
 
 
 def move_line(x: int, y: int) -> str:
     return f"{x} {y}"
+
+
+def opening_line(stones: tuple[tuple[int, int], ...] | list[tuple[int, int]]) -> str:
+    """One line announcing the stones already placed, in move order.
+
+    No colour is transmitted: the opening is a prefix of the game, so the first
+    stone is black, the second white, and so on.  The line is sent even when the
+    opening is empty, so that every player reads the same number of lines.
+    """
+    return " ".join(["opening"] + [f"{x} {y}" for x, y in stones])
 
 
 def parse_move(raw: str) -> tuple[int, int] | None:
