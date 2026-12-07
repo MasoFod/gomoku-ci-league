@@ -58,7 +58,16 @@ class RefereeTests(unittest.TestCase):
 
     def test_garbage_output_loses(self):
         black = scripted("black-bot", [(5, 5)] * 300)
-        white = raw("white-bot", "import sys\nsys.stdin.readline()\nprint('hello there')\n")
+        # Stay alive after the bad line: a player that exits first is a crash,
+        # and the test would then race the pipe instead of the protocol.
+        white = raw(
+            "white-bot",
+            "import sys\n"
+            "sys.stdin.readline()\n"
+            "print('hello there')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n",
+        )
         result = play_game(black, white, self.sandbox)
         self.assertEqual(result.winner, "black")
         self.assertEqual(result.reason, REASON_PROTOCOL)

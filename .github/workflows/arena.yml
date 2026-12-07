@@ -112,8 +112,13 @@ jobs:
 
       - name: Validate and play
         if: steps.pr.outputs.skip == 'false'
+        # The series length lives in arena.daily (DEFAULT_GAMES): ten games.
         env:
           PR_AUTHOR: ${{ steps.pr.outputs.author }}
+          # Public read-only URL: the draw samples the opponent uniformly across
+          # the rating table.  No credentials are involved, and an unreachable
+          # server only makes the draw fall back to the roster.
+          ARENA_ENDPOINT: ${{ vars.ARENA_ENDPOINT }}
         run: |
           set -euo pipefail
           python3 -m arena.daily \
@@ -123,6 +128,7 @@ jobs:
             --commit "$(cat head.sha)" \
             --base-sha "$(cat base.sha)" \
             --pr-number "${{ inputs.pr_number }}" \
+            --endpoint "${ARENA_ENDPOINT:-}" \
             --sandbox docker \
             --output result.json
 

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from arena.daily import load_roster, main, pick_opponent
+from arena.daily import DEFAULT_GAMES, fetch_ratings, load_roster, main, pick_opponent
 
 # Deliberately inline: the test suite must not depend on which players happen to
 # be registered in the repository.
@@ -65,8 +65,11 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["challenger"], "alice")
         self.assertEqual(payload["opponent"], "example-bot")
-        self.assertEqual(len(payload["games"]), 2)
-        self.assertIn(payload["score"], (0.0, 0.5, 1.0, 1.5, 2.0))
+        self.assertEqual(len(payload["games"]), DEFAULT_GAMES)
+        self.assertEqual(DEFAULT_GAMES, 10)
+        self.assertGreaterEqual(payload["score"], 0.0)
+        self.assertLessEqual(payload["score"], float(DEFAULT_GAMES))
+        self.assertEqual(payload["score"] * 2, int(payload["score"] * 2))
 
     def test_one_pr_keeps_the_same_opponent_across_commits(self):
         from arena.daily import match_seed
@@ -78,6 +81,75 @@ class DailyTests(unittest.TestCase):
         # Commit-keyed seeds are what allowed the exploit: they drift on every push.
         drifted = {pick_opponent(roster, "alice", f"commit:{i}") for i in range(20)}
         self.assertGreater(len(drifted), 1)
+
+    def test_draw_is_uniform_over_the_rating_axis(self):
+        # Cells are 250 / 500 / 250 wide over [1000, 2000]: the crowded middle
+        # is drawn about half the time, the two ends about a quarter each.
+        roster = ["alice", "low", "mid", "high"]
+        ratings = {"low": 1000.0, "mid": 1500.0, "high": 2000.0}
+        counts = {"low": 0, "mid": 0, "high": 0}
+        for i in range(600):
+            counts[pick_opponent(roster, "alice", f"s{i}", ratings)] += 1
+        self.assertGreater(counts["mid"], 240)
+        self.assertLess(counts["mid"], 360)
+        self.assertGreater(counts["low"], 100)
+        self.assertGreater(counts["high"], 100)
+
+    def test_unrated_player_still_takes_part_at_the_default_rating(self):
+        # carol has never played, so she sits at 1500 and is the top of the
+        # range; she must still be reachable by the draw.
+        roster = ["alice", "bob", "carol"]
+        ratings = {"bob": 1200.0}
+        picks = {pick_opponent(roster, "alice", f"d{i}", ratings) for i in range(200)}
+        self.assertEqual(picks, {"bob", "carol"})
+
+    def test_equal_ratings_do_not_collapse_to_one_opponent(self):
+        roster = ["alice", "bob", "carol"]
+        ratings = {"bob": 1500.0, "carol": 1500.0}
+        picks = {pick_opponent(roster, "alice", f"e{i}", ratings) for i in range(40)}
+        self.assertEqual(picks, {"bob", "carol"})
+
+    def test_no_ratings_falls_back_to_the_roster(self):
+        roster = ["alice", "bob", "carol"]
+        picks = {pick_opponent(roster, "alice", f"u{i}", {}) for i in range(40)}
+        self.assertEqual(picks, {"bob", "carol"})
+        self.assertIsNone(pick_opponent(["alice"], "alice", "u0", {"alice": 1600.0}))
+
+    def test_unreachable_endpoint_yields_no_ratings(self):
+        self.assertEqual(fetch_ratings("http://127.0.0.1:1", timeout_s=2), {})
+
+    def test_ratings_are_read_from_the_rankings_endpoint(self):
+        import http.server
+        import threading
+
+        payload = {
+            "players": [
+                {"login": "Alice", "rating": 1610.5},
+                {"login": "bob", "rating": 1490},
+            ]
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - stdlib callback name
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):  # keep the test output clean
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            ratings = fetch_ratings(f"http://127.0.0.1:{server.server_port}")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(ratings, {"alice": 1610.5, "bob": 1490.0})
 
     def test_new_player_absent_from_base_is_accepted(self):
         import shutil
