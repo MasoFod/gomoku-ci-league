@@ -1,0 +1,47 @@
+name: Playoff
+
+# Fills in the players with the thinnest record.  Started by the league
+# server's scheduler, never by GitHub itself: the server is the single clock for
+# every tournament.  The roster comes from the league server, which keeps this
+# workflow free of GitHub credentials.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pull the sandbox image
+        run: docker pull "$(python3 -c 'from arena.sandbox import DEFAULT_IMAGE; print(DEFAULT_IMAGE)')"
+
+      - name: Play the playoff
+        env:
+          ARENA_ENDPOINT: ${{ vars.ARENA_ENDPOINT }}
+        run: |
+          if [ -z "${ARENA_ENDPOINT}" ]; then
+            echo "ARENA_ENDPOINT repository variable is not set" >&2
+            exit 1
+          fi
+          python3 -m arena.league \
+            --kind playoff \
+            --endpoint "${ARENA_ENDPOINT}" \
+            --limit 8 \
+            --output result.json
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: league-result-${{ github.run_id }}
+          path: result.json
+          if-no-files-found: warn
+          retention-days: 30

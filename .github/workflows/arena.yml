@@ -1,0 +1,246 @@
+name: Arena match
+
+# Started only by the league server (or by hand).  A pull request never causes a
+# run on its own: the server watches GitHub webhooks, decides whether a
+# submission is worth playing, and dispatches this workflow.
+#
+# Two jobs, deliberately split by privilege:
+#   match   - runs the submitted program, holds no secrets, read-only token
+#   report  - never runs submitted code, holds the secrets, writes the result
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to play
+        required: true
+        type: string
+
+# Upper bound for the whole workflow; the match job narrows it per job below.
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: arena-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # The job that executes untrusted code gets a read-only token and no secrets.
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the trusted default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the pull request through the API
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "pr_number must be numeric" >&2
+            exit 1
+          fi
+          read -r state head author < <(
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["state"], d["head"]["sha"], d["user"]["login"])'
+          )
+          if [ "$state" != "open" ]; then
+            echo "pull request #${PR_NUMBER} is ${state}; nothing to play"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "skip=false"
+            echo "head=${head}"
+            echo "author=${author}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the pull request head
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD: ${{ steps.pr.outputs.head }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          fetched=$(git rev-parse FETCH_HEAD)
+          if [ "$fetched" != "$EXPECTED_HEAD" ]; then
+            # The PR moved between dispatch and execution.  Refusing is the safe
+            # answer: the server will dispatch again for the new commit.
+            echo "pull request moved while this run was queued" >&2
+            exit 1
+          fi
+          echo "$fetched" > head.sha
+          base=$(git merge-base HEAD "$fetched")
+          echo "$base" > base.sha
+          # --no-renames turns every rename into delete + add so both paths are
+          # validated instead of only the destination.
+          git diff --no-renames --name-only "$base" "$fetched" > changed.txt
+          echo "--- changed paths ---"
+          cat changed.txt
+
+      - name: Extract the submitted program (never into the working tree)
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          PR_AUTHOR: ${{ steps.pr.outputs.author }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/challenger
+          if git cat-file -e "$(cat head.sha):players/${PR_AUTHOR}/main.py" 2>/dev/null; then
+            git show "$(cat head.sha):players/${PR_AUTHOR}/main.py" > /tmp/challenger/main.py
+            echo "extracted players/${PR_AUTHOR}/main.py"
+          else
+            echo "this pull request does not contain players/${PR_AUTHOR}/main.py"
+          fi
+
+      - name: Pull the sandbox image
+        if: steps.pr.outputs.skip == 'false'
+        # The digest lives in arena/sandbox.py so CI and local runs cannot drift.
+        run: docker pull "$(python3 -c 'from arena.sandbox import DEFAULT_IMAGE; print(DEFAULT_IMAGE)')"
+
+      - name: Validate and play
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          PR_AUTHOR: ${{ steps.pr.outputs.author }}
+        run: |
+          set -euo pipefail
+          python3 -m arena.daily \
+            --author "${PR_AUTHOR}" \
+            --challenger /tmp/challenger/main.py \
+            --changed-files changed.txt \
+            --commit "$(cat head.sha)" \
+            --base-sha "$(cat base.sha)" \
+            --pr-number "${{ inputs.pr_number }}" \
+            --sandbox docker \
+            --output result.json
+
+      - name: Upload the match result
+        if: always() && steps.pr.outputs.skip == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: match-result-${{ github.run_id }}
+          path: result.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  report:
+    # Runs even when the match failed, so a rejection still reaches the league
+    # and the pull request author still gets a comment.
+    needs: match
+    if: always() && needs.match.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # This job never executes submitted code, so it may write.
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Check out the trusted default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download the match result
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "match-result-*"
+          path: artifact
+          merge-multiple: true
+
+      - name: Did we get a result?
+        id: found
+        run: |
+          if [ -f artifact/result.json ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            head -c 4000 artifact/result.json
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "no artifact for this run (nothing to play, or the match job failed early)"
+          fi
+
+      - name: Report the score
+        id: report
+        if: steps.found.outputs.ok == 'true'
+        env:
+          ARENA_ENDPOINT: ${{ vars.ARENA_ENDPOINT }}
+          ARENA_HMAC_KEY: ${{ secrets.ARENA_HMAC_KEY }}
+        run: |
+          if [ -z "${ARENA_ENDPOINT}" ]; then
+            echo "ARENA_ENDPOINT repository variable is not set" >&2
+            exit 1
+          fi
+          python3 -m arena.report \
+            --result artifact/result.json \
+            --endpoint "${ARENA_ENDPOINT%/}/api/results"
+
+      - name: Comment on the pull request
+        if: always() && steps.found.outputs.ok == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const data = JSON.parse(fs.readFileSync('artifact/result.json', 'utf8'));
+            const result = Array.isArray(data) ? null : data;
+            if (!result || !result.pr_number) {
+              core.info('not a pull-request match, nothing to comment on');
+              return;
+            }
+            const lines = result.status === 'ok'
+              ? [
+                  `**${result.challenger}** vs **${result.opponent}**`,
+                  ``,
+                  `Score: \`${result.score}\` over ${result.games.length} game(s)`,
+                  ``,
+                  '| # | Black | White | Winner | Reason | Moves |',
+                  '|---|-------|-------|--------|--------|-------|',
+                  ...result.games.map((g, i) =>
+                    `| ${i + 1} | ${g.black} | ${g.white} | ${g.winner ?? 'draw'} | ${g.reason} | ${g.moves.length} |`
+                  ),
+                ]
+              : ['This pull request cannot be accepted:', '', ...result.errors.map(e => `- ${e}`)];
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: result.pr_number,
+              body: lines.join('\n'),
+            });
+
+      - name: Merge the pull request
+        if: steps.report.outcome == 'success'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const data = JSON.parse(fs.readFileSync('artifact/result.json', 'utf8'));
+            const result = Array.isArray(data) ? null : data;
+            if (!result || !result.pr_number) {
+              core.info('not a pull-request match');
+              return;
+            }
+            if (result.status !== 'ok') {
+              core.info('result is not ok, leaving the pull request open');
+              return;
+            }
+            await github.rest.pulls.merge({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: result.pr_number,
+              merge_method: 'squash',
+            });
+            core.info(`merged #${result.pr_number}`);

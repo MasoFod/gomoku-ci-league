@@ -1,0 +1,46 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from arena.daily import load_roster
+from arena.league import run_tournament
+from arena.sandbox import Sandbox
+
+REPO = Path(__file__).resolve().parent.parent
+EXAMPLE = (REPO / "players" / "example-bot" / "main.py").read_text("utf-8")
+
+
+class LeagueTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        for name in ("alice", "bob", "carol"):
+            target = self.root / "players" / name
+            target.mkdir(parents=True)
+            (target / "main.py").write_text(EXAMPLE, "utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_round_robin_pairs_every_player_once(self):
+        with Sandbox(mode="local") as sandbox:
+            results = run_tournament(
+                self.root, ["alice", "bob", "carol"], "masters", 2, sandbox
+            )
+        self.assertEqual(len(results), 3)
+        pairs = {(r["challenger"], r["opponent"]) for r in results}
+        self.assertEqual(pairs, {("alice", "bob"), ("alice", "carol"), ("bob", "carol")})
+        for result in results:
+            self.assertEqual(result["kind"], "masters")
+            self.assertEqual(len(result["games"]), 2)
+            self.assertTrue(result["match_key"].startswith("masters:"))
+            self.assertLessEqual(result["score"], 2.0)
+
+    def test_roster_ignores_directories_without_program(self):
+        (self.root / "players" / "dave").mkdir()
+        roster = load_roster(self.root)
+        self.assertEqual(roster, ["alice", "bob", "carol"])
+
+
+if __name__ == "__main__":
+    unittest.main()
