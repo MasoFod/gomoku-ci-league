@@ -130,7 +130,48 @@ class AppTests(unittest.TestCase):
         page = self.client.get("/")
         self.assertEqual(page.status_code, 200)
         self.assertIn("alice", page.text)
+        self.assertIn("五子棋 CI 联赛", page.text)
+
+    def test_page_links_to_the_repository_and_the_author(self):
+        page = self.client.get("/")
+        self.assertIn("https://github.com/MasoFod/gomoku-ci-league", page.text)
+        self.assertIn("https://masofod.top", page.text)
+
+    def test_pages_are_chinese_by_default(self):
+        page = self.client.get("/")
+        self.assertIn('lang="zh-CN"', page.text)
+        self.assertIn("排行榜", page.text)
+        self.assertNotIn("Leaderboard", page.text)
+
+    def test_english_is_available_on_every_page(self):
+        self.record_one_match()
+        page = self.client.get("/?lang=en")
+        self.assertIn('lang="en"', page.text)
         self.assertIn("Gomoku CI League", page.text)
+        self.assertIn("Leaderboard", page.text)
+        card = self.client.get("/player/alice?lang=en")
+        self.assertEqual(card.status_code, 200)
+        self.assertIn("Ladders", card.text)
+        self.assertIn("No such player", self.client.get("/player/nobody?lang=en").text)
+        # An unknown language falls back to the default instead of 422-ing.
+        self.assertEqual(self.client.get("/?lang=xx").status_code, 200)
+        self.assertIn("排行榜", self.client.get("/?lang=xx").text)
+
+    def test_english_survives_the_tabs_the_cards_and_the_search_box(self):
+        self.record_one_match()
+        page = self.client.get("/?lang=en").text
+        self.assertIn("/?variant=big&amp;lang=en", page)
+        self.assertIn("/player/alice?variant=main&amp;lang=en", page)
+        self.assertIn("name='lang' value='en'", page)
+        card = self.client.get("/player/alice?lang=en").text
+        self.assertIn("/player/bob?lang=en", card)
+        self.assertIn("/?lang=en", card)  # the back link keeps the language
+
+    def test_search_redirect_keeps_the_language(self):
+        response = self.client.get(
+            "/player", params={"login": "alice", "lang": "en"}, follow_redirects=False
+        )
+        self.assertEqual(response.headers["location"], "/player/alice?lang=en")
 
     def test_rankings_are_per_variant(self):
         body = json.dumps(result_payload()).encode()
@@ -194,7 +235,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn("alice", page.text)
         self.assertIn("bob", page.text)  # the opponent is named
-        self.assertIn("Ladders", page.text)
+        self.assertIn("赛项", page.text)
         self.assertIn("/player/bob", page.text)
 
     def test_player_page_tolerates_an_unknown_board(self):

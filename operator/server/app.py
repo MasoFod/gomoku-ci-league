@@ -40,6 +40,87 @@ VARIANT_LABELS = {
     "big_renju": "20x20 renju",
 }
 
+# The site is Chinese by default; ``?lang=en`` switches a page without touching
+# any stored data, so the language never has to be remembered server-side.
+LANGS = (("zh", "中文"), ("en", "EN"))
+DEFAULT_LANG = "zh"
+
+PROJECT_URL = "https://github.com/MasoFod/gomoku-ci-league"
+HOME_URL = "https://masofod.top"
+
+# Every human-readable string in the three page templates.  Names, board labels
+# and timestamps never live here: they are the same in both languages.
+TEXT = {
+    "zh": {
+        "html_lang": "zh-CN",
+        "site": "五子棋 CI 联赛",
+        "sub": "每个 PR 都会为每个入口文件打十局。等级分使用 Elo，K=16，初始 1500，每个棋盘独立排行。",
+        "repo": "项目地址",
+        "home": "个人主页",
+        "search_label": "玩家登录名",
+        "search_placeholder": "输入 GitHub 登录名",
+        "find": "查找",
+        "leaderboard": "排行榜",
+        "recent": "最近比赛",
+        "no_players": "还没有对局记录",
+        "no_matches": "还没有对局",
+        "player": "玩家",
+        "kind": "类型",
+        "board": "棋盘",
+        "challenger": "挑战者",
+        "opponent": "对手",
+        "score": "比分",
+        "date": "日期",
+        "rank": "排名",
+        "games": "场次",
+        "wins": "胜",
+        "draws": "平",
+        "losses": "负",
+        "win_rate": "胜率",
+        "last_played": "最近对局",
+        "ladders": "赛项",
+        "back": "← 排行榜",
+        "games_played": "{games} 场对局",
+        "first_seen": "首次出现于 {date}",
+        "missing_title": "无此玩家",
+        "missing_sub": "<strong>{login}</strong> 还没有任何联赛对局。",
+    },
+    "en": {
+        "html_lang": "en",
+        "site": "Gomoku CI League",
+        "sub": "Every pull request plays ten games per entry file. Ratings are Elo, K=16, starting at 1500, and each board has its own ladder.",
+        "repo": "Repository",
+        "home": "Homepage",
+        "search_label": "Player login",
+        "search_placeholder": "Look up a player",
+        "find": "Find",
+        "leaderboard": "Leaderboard",
+        "recent": "Recent matches",
+        "no_players": "no matches recorded yet",
+        "no_matches": "nothing played yet",
+        "player": "Player",
+        "kind": "Kind",
+        "board": "Board",
+        "challenger": "Challenger",
+        "opponent": "Opponent",
+        "score": "Score",
+        "date": "Date",
+        "rank": "Rank",
+        "games": "Games",
+        "wins": "W",
+        "draws": "D",
+        "losses": "L",
+        "win_rate": "Win rate",
+        "last_played": "Last played",
+        "ladders": "Ladders",
+        "back": "← Leaderboard",
+        "games_played": "{games} games recorded",
+        "first_seen": "first seen {date}",
+        "missing_title": "No such player",
+        "missing_sub": "<strong>{login}</strong> has no recorded league match.",
+    },
+}
+
 # A match result is a few tens of kilobytes and a pull_request delivery is well
 # under a megabyte.  Both limits have to be enforced while reading: awaiting the
 # whole body first would let an unauthenticated caller spend the server's memory
@@ -255,47 +336,88 @@ def create_app(
         return {"ok": True, "tournament": kind, "workflow": workflow}
 
     @app.get("/", response_class=HTMLResponse)
-    def leaderboard(variant: str = DEFAULT_VARIANT) -> str:
+    def leaderboard(variant: str = DEFAULT_VARIANT, lang: str = DEFAULT_LANG) -> str:
         board = known_variant(variant)
-        return render(board, database.leaderboard(100, board), database.recent_matches(15, board))
+        language = normalise_lang(lang)
+        return render(
+            board, language, database.leaderboard(100, board), database.recent_matches(15, board)
+        )
 
     @app.get("/player/{login}", response_class=HTMLResponse)
-    def player_page(login: str, variant: str = DEFAULT_VARIANT) -> HTMLResponse:
+    def player_page(
+        login: str, variant: str = DEFAULT_VARIANT, lang: str = DEFAULT_LANG
+    ) -> HTMLResponse:
+        language = normalise_lang(lang)
         boards = database.player_boards(login)
         if not boards:
-            return HTMLResponse(render_missing(login), status_code=404)
+            return HTMLResponse(render_missing(login, language), status_code=404)
         # A hand-edited query string should not 422 a page a person is reading;
         # an unknown board simply means "no particular ladder on screen".
         board = variant if variant in VARIANTS else DEFAULT_VARIANT
         return HTMLResponse(
-            render_player(login, board, boards, database.player_matches(login, 25))
+            render_player(login, board, language, boards, database.player_matches(login, 25))
         )
 
     @app.get("/player")
-    def player_search(login: str = "") -> RedirectResponse:
+    def player_search(login: str = "", lang: str = DEFAULT_LANG) -> RedirectResponse:
         """Behind the search box: canonicalise the URL, then let the page decide."""
         wanted = login.strip()
+        language = normalise_lang(lang)
         if not wanted:
-            return RedirectResponse("/", status_code=303)
-        return RedirectResponse(f"/player/{quote(wanted)}", status_code=303)
+            return RedirectResponse("/" + _query(language), status_code=303)
+        return RedirectResponse(
+            f"/player/{quote(wanted)}" + _query(language), status_code=303
+        )
 
     return app
 
 
-def _player_link(login: str, variant: str | None = None) -> str:
-    target = f"/player/{quote(login)}"
+def normalise_lang(lang: str) -> str:
+    """An unknown ``lang`` falls back to Chinese instead of 422-ing a page."""
+    return lang if lang in TEXT else DEFAULT_LANG
+
+
+def _text(lang: str) -> dict:
+    return TEXT[lang]
+
+
+def _query(lang: str, variant: str | None = None) -> str:
+    """In-site query string: board first, language only when it is not the default."""
+    parts: list[str] = []
     if variant:
-        target += f"?variant={quote(variant)}"
+        parts.append(f"variant={quote(variant)}")
+    if lang != DEFAULT_LANG:
+        parts.append(f"lang={quote(lang)}")
+    return "?" + "&".join(parts) if parts else ""
+
+
+def _actions(lang: str, path: str, variant: str | None = None) -> str:
+    """Repository, homepage and the language switch, shared by every page."""
+    t = _text(lang)
+    langs = "".join(
+        f"<a href='{html.escape(path + _query(code, variant))}'"
+        f"{' class=\"on\"' if code == lang else ''}>{label}</a>"
+        for code, label in LANGS
+    )
+    return (
+        f"<a class='btn' href='{PROJECT_URL}' target='_blank' rel='noopener'>{html.escape(t['repo'])}</a>"
+        f"<a class='btn' href='{HOME_URL}' target='_blank' rel='noopener'>{html.escape(t['home'])}</a>"
+        f"<span class='langs'>{langs}</span>"
+    )
+
+
+def _player_link(login: str, lang: str, variant: str | None = None) -> str:
+    target = f"/player/{quote(login)}" + _query(lang, variant)
     return f"<a href='{html.escape(target)}'>{html.escape(login)}</a>"
 
 
-def _row(player: dict, rank: int, variant: str) -> str:
+def _row(player: dict, rank: int, variant: str, lang: str) -> str:
     games = player["games"] or 0
     win_rate = f"{player['wins'] / games * 100:.0f}%" if games else "-"
     return (
         "<tr>"
         f"<td class='rank'>{rank}</td>"
-        f"<td class='login'>{_player_link(player['login'], variant)}</td>"
+        f"<td class='login'>{_player_link(player['login'], lang, variant)}</td>"
         f"<td class='rating'>{player['rating']:.1f}</td>"
         f"<td>{games}</td>"
         f"<td>{player['wins']}</td>"
@@ -320,9 +442,9 @@ def _match(match: dict) -> str:
     )
 
 
-def _tabs(current: str) -> str:
+def _tabs(current: str, lang: str) -> str:
     return "".join(
-        f"<a href='/?variant={html.escape(key)}'"
+        f"<a href='{html.escape('/' + _query(lang, key))}'"
         f"{' class=\"on\"' if key == current else ''}>"
         f"{html.escape(VARIANT_LABELS.get(key, key))}</a>"
         for key in VARIANTS
@@ -351,7 +473,7 @@ def _board_row(board: dict, current: str) -> str:
     )
 
 
-def _player_match(match: dict, login: str) -> str:
+def _player_match(match: dict, login: str, lang: str) -> str:
     """A match row from one player's side: the other name, and their points."""
     opponent = match["opponent"] if match["challenger"] == login else match["challenger"]
     flag = "" if match["status"] == "ok" else f" <span class='tag'>{html.escape(match['reason'])}</span>"
@@ -360,74 +482,93 @@ def _player_match(match: dict, login: str) -> str:
         "<tr>"
         f"<td>{html.escape(match['kind'])}</td>"
         f"<td>{html.escape(match.get('variant') or DEFAULT_VARIANT)}</td>"
-        f"<td class='login'>{_player_link(opponent)}</td>"
+        f"<td class='login'>{_player_link(opponent, lang)}</td>"
         f"<td>{score}</td>"
         f"<td>{html.escape(match['recorded_at'][:10])}{flag}</td>"
         "</tr>"
     )
 
 
-def _tabs(current: str) -> str:
-    return "".join(
-        f"<a href='/?variant={html.escape(key)}'"
-        f"{' class=\"on\"' if key == current else ''}>"
-        f"{html.escape(VARIANT_LABELS.get(key, key))}</a>"
-        for key in VARIANTS
+def _find_form(lang: str) -> str:
+    """The search box; the language is carried so the redirect keeps it."""
+    t = _text(lang)
+    hidden = (
+        ""
+        if lang == DEFAULT_LANG
+        else f"<input type='hidden' name='lang' value='{html.escape(lang)}'>"
     )
-
-
-def _find_form() -> str:
     return (
         "<form class='find' action='/player' method='get'>"
-        "<input name='login' placeholder='Look up a player' aria-label='Player login'"
+        f"{hidden}"
+        f"<input name='login' placeholder='{html.escape(t['search_placeholder'])}'"
+        f" aria-label='{html.escape(t['search_label'])}'"
         " autocomplete='off' spellcheck='false'>"
-        "<button type='submit'>Find</button>"
+        f"<button type='submit'>{html.escape(t['find'])}</button>"
         "</form>"
     )
 
 
-def render(variant: str, players: list[dict], matches: list[dict]) -> str:
-    rows = "".join(_row(p, i + 1, variant) for i, p in enumerate(players)) or (
-        "<tr><td colspan='8' class='empty'>no matches recorded yet</td></tr>"
+def render(variant: str, lang: str, players: list[dict], matches: list[dict]) -> str:
+    t = _text(lang)
+    rows = "".join(_row(p, i + 1, variant, lang) for i, p in enumerate(players)) or (
+        f"<tr><td colspan='8' class='empty'>{html.escape(t['no_players'])}</td></tr>"
     )
     recent = "".join(_match(m) for m in matches) or (
-        "<tr><td colspan='6' class='empty'>nothing played yet</td></tr>"
+        f"<tr><td colspan='6' class='empty'>{html.escape(t['no_matches'])}</td></tr>"
     )
     label = html.escape(VARIANT_LABELS.get(variant, variant))
     return PAGE.format(
         style=STYLE,
+        t=t,
+        lang_attr=t["html_lang"],
         rows=rows,
         recent=recent,
-        tabs=_tabs(variant),
-        find=_find_form(),
+        tabs=_tabs(variant, lang),
+        find=_find_form(lang),
+        actions=_actions(lang, "/", variant),
         variant_label=label,
     )
 
 
 def render_player(
-    login: str, current: str, boards: list[dict], matches: list[dict]
+    login: str, current: str, lang: str, boards: list[dict], matches: list[dict]
 ) -> str:
+    t = _text(lang)
     rows = "".join(_board_row(board, current) for board in boards)
-    recent = "".join(_player_match(match, login) for match in matches) or (
-        "<tr><td colspan='5' class='empty'>no matches recorded yet</td></tr>"
+    recent = "".join(_player_match(match, login, lang) for match in matches) or (
+        f"<tr><td colspan='5' class='empty'>{html.escape(t['no_matches'])}</td></tr>"
     )
     games = sum(board["games"] or 0 for board in boards)
     seen = min((b["first_seen"] for b in boards if b["first_seen"]), default="")
-    summary = f"{games} games recorded"
+    summary = t["games_played"].format(games=games)
     if seen:
-        summary += f" &middot; first seen {html.escape(seen[:10])}"
+        summary += " &middot; " + t["first_seen"].format(date=html.escape(seen[:10]))
     return PLAYER_PAGE.format(
         style=STYLE,
+        t=t,
+        lang_attr=t["html_lang"],
         login=html.escape(login),
         summary=summary,
         boards=rows,
         recent=recent,
-        find=_find_form(),
+        find=_find_form(lang),
+        back="/" + _query(lang),
+        actions=_actions(lang, f"/player/{quote(login)}", current),
     )
 
 
-def render_missing(login: str) -> str:
-    return MISSING_PAGE.format(style=STYLE, login=html.escape(login), find=_find_form())
+def render_missing(login: str, lang: str) -> str:
+    t = _text(lang)
+    return MISSING_PAGE.format(
+        style=STYLE,
+        t=t,
+        lang_attr=t["html_lang"],
+        login=html.escape(login),
+        summary=t["missing_sub"].format(login=html.escape(login)),
+        find=_find_form(lang),
+        back="/" + _query(lang),
+        actions=_actions(lang, f"/player/{quote(login)}"),
+    )
 
 
 # Shared by every page, so the templates below are formatted rather than
@@ -480,39 +621,58 @@ STYLE = """
                  border-radius: 6px; cursor: pointer; }
   .find button:hover { background: #8bf0bd; }
   .back { font-size: .85rem; margin: 0 0 1rem; }
+  .top { display: flex; flex-wrap: wrap; gap: .9rem 1.5rem;
+         justify-content: space-between; align-items: flex-start;
+         margin: 0 0 1.8rem; }
+  .top .sub { margin: 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }
+  .actions .btn { font-size: .8rem; color: #e6e8ee; padding: .35rem .7rem;
+                  border: 1px solid #232838; border-radius: 6px; }
+  .actions .btn:hover { color: #6ee7a8; border-color: #6ee7a8; }
+  .langs { display: inline-flex; border: 1px solid #232838; border-radius: 6px;
+           overflow: hidden; }
+  .langs a { font-size: .78rem; padding: .35rem .6rem; color: #8b93a7; }
+  .langs a:hover { color: #e6e8ee; }
+  .langs a.on { color: #0f1115; background: #6ee7a8; font-weight: 600; }
+  .langs a.on:hover { color: #0f1115; }
 """
 
 
 PAGE = """<!doctype html>
-<html lang="en">
+<html lang="{lang_attr}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gomoku CI League</title>
+<title>{t[site]}</title>
 <style>{style}</style>
 </head>
 <body>
 <div class="wrap">
-  <h1>Gomoku CI League</h1>
-  <p class="sub">Every pull request plays ten games per entry file. Ratings are Elo, K=16, starting at 1500, and each board has its own ladder.</p>
+  <div class="top">
+    <div>
+      <h1>{t[site]}</h1>
+      <p class="sub">{t[sub]}</p>
+    </div>
+    <div class="actions">{actions}</div>
+  </div>
 
   {find}
 
   <nav class="tabs">{tabs}</nav>
 
-  <h2>Leaderboard &mdash; {variant_label}</h2>
+  <h2>{t[leaderboard]} &mdash; {variant_label}</h2>
   <table>
     <thead><tr>
-      <th>#</th><th>Player</th><th>Elo</th><th>Games</th>
-      <th>W</th><th>D</th><th>L</th><th>Win rate</th>
+      <th>#</th><th>{t[player]}</th><th>Elo</th><th>{t[games]}</th>
+      <th>{t[wins]}</th><th>{t[draws]}</th><th>{t[losses]}</th><th>{t[win_rate]}</th>
     </tr></thead>
     <tbody>{rows}</tbody>
   </table>
 
-  <h2>Recent matches</h2>
+  <h2>{t[recent]}</h2>
   <table>
     <thead><tr>
-      <th>Kind</th><th>Board</th><th>Challenger</th><th>Opponent</th><th>Score</th><th>Date</th>
+      <th>{t[kind]}</th><th>{t[board]}</th><th>{t[challenger]}</th><th>{t[opponent]}</th><th>{t[score]}</th><th>{t[date]}</th>
     </tr></thead>
     <tbody>{recent}</tbody>
   </table>
@@ -523,34 +683,39 @@ PAGE = """<!doctype html>
 
 
 PLAYER_PAGE = """<!doctype html>
-<html lang="en">
+<html lang="{lang_attr}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{login} &middot; Gomoku CI League</title>
+<title>{login} &middot; {t[site]}</title>
 <style>{style}</style>
 </head>
 <body>
 <div class="wrap">
-  <p class="back"><a href="/">&larr; Leaderboard</a></p>
-  <h1>{login}</h1>
-  <p class="sub">{summary}</p>
+  <p class="back"><a href="{back}">{t[back]}</a></p>
+  <div class="top">
+    <div>
+      <h1>{login}</h1>
+      <p class="sub">{summary}</p>
+    </div>
+    <div class="actions">{actions}</div>
+  </div>
 
   {find}
 
-  <h2>Ladders</h2>
+  <h2>{t[ladders]}</h2>
   <table class="cards">
     <thead><tr>
-      <th>Board</th><th>Elo</th><th>Rank</th><th>Games</th>
-      <th>W</th><th>D</th><th>L</th><th>Win rate</th><th>Last played</th>
+      <th>{t[board]}</th><th>Elo</th><th>{t[rank]}</th><th>{t[games]}</th>
+      <th>{t[wins]}</th><th>{t[draws]}</th><th>{t[losses]}</th><th>{t[win_rate]}</th><th>{t[last_played]}</th>
     </tr></thead>
     <tbody>{boards}</tbody>
   </table>
 
-  <h2>Recent matches</h2>
+  <h2>{t[recent]}</h2>
   <table>
     <thead><tr>
-      <th>Kind</th><th>Board</th><th>Opponent</th><th>Score</th><th>Date</th>
+      <th>{t[kind]}</th><th>{t[board]}</th><th>{t[opponent]}</th><th>{t[score]}</th><th>{t[date]}</th>
     </tr></thead>
     <tbody>{recent}</tbody>
   </table>
@@ -561,18 +726,23 @@ PLAYER_PAGE = """<!doctype html>
 
 
 MISSING_PAGE = """<!doctype html>
-<html lang="en">
+<html lang="{lang_attr}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>No such player &middot; Gomoku CI League</title>
+<title>{t[missing_title]} &middot; {t[site]}</title>
 <style>{style}</style>
 </head>
 <body>
 <div class="wrap">
-  <p class="back"><a href="/">&larr; Leaderboard</a></p>
-  <h1>No such player</h1>
-  <p class="sub"><strong>{login}</strong> has no recorded league match.</p>
+  <p class="back"><a href="{back}">{t[back]}</a></p>
+  <div class="top">
+    <div>
+      <h1>{t[missing_title]}</h1>
+      <p class="sub">{summary}</p>
+    </div>
+    <div class="actions">{actions}</div>
+  </div>
 
   {find}
 </div>
