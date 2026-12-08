@@ -1,0 +1,42 @@
+services:
+  api:
+    build: .
+    image: gomoku-league-api
+    environment:
+      ARENA_DB: /data/arena.db
+      ARENA_OIDC_AUDIENCE: gomoku-league
+      ARENA_REPOSITORY: ${ARENA_REPOSITORY:-}
+      ARENA_REPO_REF: ${ARENA_REPO_REF:-main}
+      ARENA_WORKFLOW_FILE: ${ARENA_WORKFLOW_FILE:-arena.yml}
+      # Fine-grained PAT with actions:write and pull_requests:read.
+      ARENA_GITHUB_TOKEN: ${ARENA_GITHUB_TOKEN:-}
+      # Signs GitHub pull_request deliveries; also the token for /api/dispatch.
+      ARENA_WEBHOOK_SECRET: ${ARENA_WEBHOOK_SECRET:-}
+      ARENA_ADMIN_TOKEN: ${ARENA_ADMIN_TOKEN:-}
+      # No default on purpose: an unset key means the endpoint stays closed
+      # rather than accepting a well-known secret.
+      ARENA_HMAC_KEY: ${ARENA_HMAC_KEY:-}
+    ports:
+      # Loopback only: a reverse proxy in front of the container terminates TLS
+      # and forwards to http://127.0.0.1:8000.  Publishing on 0.0.0.0 would put
+      # the admin endpoints on the internet over plain HTTP.
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - arena-data:/data
+    # Ceiling for the API itself: it holds the ratings and the dispatch log but
+    # never runs untrusted code, so this is a safety net, not a sandbox.
+    mem_limit: 512m
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  arena-data:

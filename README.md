@@ -92,6 +92,7 @@ python3 -m unittest discover -s tests
 ```text
 arena/     裁判、棋盘、协议、沙箱、校验与命令行入口
 players/   所有参赛程序
+operator/  联赛服务端（FastAPI + SQLite，见 operator/README.md）
 tests/     单元测试
 ```
 

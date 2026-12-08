@@ -92,6 +92,7 @@ python3 -m unittest discover -s tests
 ```text
 arena/     referee, board, protocol, sandbox, validation and CLI entry points
 players/   all submitted programs
+operator/  league server (FastAPI + SQLite, see operator/README.md)
 tests/     unit tests
 ```
 

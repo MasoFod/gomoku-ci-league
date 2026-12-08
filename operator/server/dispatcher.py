@@ -1,0 +1,124 @@
+"""Decide whether a pull request event should start a match.
+
+The pull request itself never runs anything.  The server is the only caller of
+``arena.yml``, and this module is the policy that call obeys.
+
+Rules:
+
+* only pull requests targeting the default branch
+* drafts wait until they are marked ready for review
+* ``opened`` / ``reopened`` / ``ready_for_review`` start a match
+* ``synchronize`` starts a match only if this pull request has not already
+  produced a settled result, so "push until the draw is kind" costs nothing
+* a GitHub delivery id is honoured once, which makes redelivery harmless
+* one commit is sent to the workflow at most ``MAX_DISPATCHES_PER_HEAD`` times,
+  so closing and reopening a pull request cannot start match jobs forever
+* one author gets at most ``DAILY_DISPATCH_LIMIT`` match jobs a day, which bounds
+  the CI minutes a single account can spend across many pull requests
+
+The last two are the compute-side quotas.  Capping *scored* results says nothing
+about a pull request that is reopened in a loop and never scores at all.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from server.db import (
+    DAILY_DISPATCH_LIMIT,
+    MAX_DISPATCHES_PER_HEAD,
+    Database,
+)
+from server.github import GitHubClient, GitHubError
+
+PLAYABLE_ACTIONS = frozenset({"opened", "reopened", "ready_for_review", "synchronize"})
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str  # dispatched | skipped | failed
+    reason: str
+    pr_number: int | None = None
+    head: str | None = None
+
+    def as_dict(self) -> dict:
+        return {
+            "status": self.status,
+            "reason": self.reason,
+            "pr_number": self.pr_number,
+            "head": self.head,
+        }
+
+
+class Dispatcher:
+    def __init__(
+        self,
+        client: GitHubClient,
+        db: Database,
+        default_branch: str = "main",
+    ) -> None:
+        self.client = client
+        self.db = db
+        self.default_branch = default_branch
+
+    def handle(self, payload: dict, delivery_id: str, action: str) -> Outcome:
+        pr = payload.get("pull_request") or {}
+        number = pr.get("number") or payload.get("number")
+        head = (pr.get("head") or {}).get("sha")
+        author = (pr.get("user") or {}).get("login")
+        base = (pr.get("base") or {}).get("ref")
+        draft = bool(pr.get("draft"))
+
+        def skip(reason: str) -> Outcome:
+            if number:
+                self.db.record_dispatch(
+                    delivery_id, number, head, action, "skipped", reason, author
+                )
+            return Outcome("skipped", reason, number, head)
+
+        if action not in PLAYABLE_ACTIONS:
+            return skip(f"action {action!r} is not playable")
+        if base != self.default_branch:
+            return skip(f"targets {base!r}, not {self.default_branch!r}")
+        if draft and action != "ready_for_review":
+            return skip("draft pull request")
+        if not number or not author or not head:
+            return skip("incomplete payload")
+        if self.db.delivery_seen(delivery_id):
+            return skip("delivery already handled")
+
+        if action == "synchronize" and self.db.has_scored_pr(author, number):
+            return skip("this pull request already scored")
+
+        # Compute quotas.  A commit may be played twice (a replay is legitimate
+        # when the sandbox never came up) but never a third time, and no author
+        # may start more than a handful of jobs a day.
+        if self.db.dispatch_count(number, head) >= MAX_DISPATCHES_PER_HEAD:
+            return skip("this commit was already dispatched")
+        if self.db.dispatches_today(author) >= DAILY_DISPATCH_LIMIT:
+            return skip("daily dispatch quota for this author is exhausted")
+
+        try:
+            self.client.dispatch(number)
+        except GitHubError as exc:
+            self.db.record_dispatch(
+                delivery_id, number, head, action, "failed", str(exc), author
+            )
+            return Outcome("failed", str(exc), number, head)
+
+        self.db.record_dispatch(
+            delivery_id, number, head, action, "dispatched", "ok", author
+        )
+        return Outcome("dispatched", "ok", number, head)
+
+    def handle_safe(self, payload: dict, delivery_id: str, action: str) -> Outcome:
+        """Same as :meth:`handle` but never lets an exception escape a background task."""
+        try:
+            return self.handle(payload, delivery_id, action)
+        except Exception as exc:  # noqa: BLE001 - last line of defence
+            number = (payload.get("pull_request") or {}).get("number")
+            if number:
+                self.db.record_dispatch(
+                    delivery_id, number, None, action, "failed", f"unexpected: {exc}"
+                )
+            return Outcome("failed", f"unexpected: {exc}", number, None)

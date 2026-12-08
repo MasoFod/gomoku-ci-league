@@ -1,0 +1,620 @@
+"""HTTP surface for the league.
+
+    POST /api/webhook/github   GitHub pull_request events (signature required)
+    POST /api/dispatch/{n}     force one match, admin token required
+    POST /api/results          append one match result (OIDC or HMAC required)
+    GET  /api/rankings         Elo table
+    GET  /api/matches          recent match log
+    GET  /api/playoff          roster for the next playoff round
+    GET  /api/dispatches       recent dispatch decisions
+    GET  /api/players/{login}  one player's record, ladder by ladder
+    GET  /                     human-readable leaderboard
+    GET  /player/{login}       human-readable player card
+"""
+
+from __future__ import annotations
+
+import html
+import hmac
+import json
+import os
+import uuid
+from urllib.parse import quote
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from server.auth import AuthError, GitHubOIDC, authenticate
+from server.db import DEFAULT_VARIANT, VARIANTS, Database, DuplicateMatch
+from server.dispatcher import Dispatcher
+from server.github import GitHubClient, GitHubError, verify_delivery
+
+REQUIRED_FIELDS = ("match_key", "challenger", "opponent", "status")
+
+# Shown as the tab labels on the leaderboard page.  Ratings are per variant, so
+# the page would be meaningless without saying which board is on screen.
+VARIANT_LABELS = {
+    "main": "15x15",
+    "big": "20x20",
+    "renju": "15x15 renju",
+    "big_renju": "20x20 renju",
+}
+
+# A match result is a few tens of kilobytes and a pull_request delivery is well
+# under a megabyte.  Both limits have to be enforced while reading: awaiting the
+# whole body first would let an unauthenticated caller spend the server's memory
+# before any signature is checked.
+MAX_BODY_BYTES = 2 * 1024 * 1024
+
+# Scheduled tournaments are started by hand, never by a timer.  Both workflows
+# are still plain workflow_dispatch, so this is the only way they begin.
+TOURNAMENTS = {
+    "playoff": "playoff.yml",
+    "masters": "masters.yml",
+}
+
+
+async def read_body_capped(request: Request, limit: int = MAX_BODY_BYTES) -> bytes:
+    """Read the request body, refusing anything above ``limit`` bytes.
+
+    Streamed on purpose: ``await request.body()`` would buffer whatever arrives,
+    so the cap has to be applied chunk by chunk while reading.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            size = int(declared)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid content-length") from exc
+        if size > limit:
+            raise HTTPException(status_code=413, detail="request body too large")
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail="request body too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def create_app(
+    db_path: str | None = None,
+    oidc: GitHubOIDC | None = None,
+    hmac_secret: str | None = None,
+    github: GitHubClient | None = None,
+    webhook_secret: str | None = None,
+    admin_token: str | None = None,
+    default_branch: str = "main",
+) -> FastAPI:
+    database = Database(db_path or os.environ.get("ARENA_DB", "arena.db"))
+    dispatcher = Dispatcher(github, database, default_branch) if github else None
+    app = FastAPI(title="Gomoku CI League", docs_url="/api/docs", openapi_url="/api/openapi.json")
+
+    def require_admin(request: Request) -> None:
+        supplied = request.headers.get("x-arena-admin", "")
+        if not admin_token or not hmac.compare_digest(supplied, admin_token):
+            raise HTTPException(status_code=401, detail="admin token required")
+
+    def known_variant(variant: str) -> str:
+        """Refuse an unknown board name rather than showing an empty ladder."""
+        if variant not in VARIANTS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown variant {variant!r}; choose from {', '.join(VARIANTS)}",
+            )
+        return variant
+
+    @app.get("/healthz")
+    def healthz() -> dict:
+        return {"ok": True}
+
+    @app.post("/api/results")
+    async def submit(request: Request) -> dict:
+        body = await read_body_capped(request)
+        try:
+            scheme = authenticate(dict(request.headers), body, oidc, hmac_secret)
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="invalid json") from exc
+
+        missing = [field for field in REQUIRED_FIELDS if not payload.get(field)]
+        if missing:
+            raise HTTPException(status_code=422, detail=f"missing fields: {', '.join(missing)}")
+
+        # An unknown board would silently create a rating pool nobody can look
+        # at, so a typo is refused while the match is still unsaved.
+        known_variant(payload.get("variant", DEFAULT_VARIANT))
+
+        try:
+            summary = database.record(payload)
+        except DuplicateMatch as exc:
+            raise HTTPException(status_code=409, detail="duplicate match") from exc
+        return {"authenticated_as": scheme, **summary}
+
+    @app.get("/api/rankings")
+    def rankings(limit: int = 100, variant: str = DEFAULT_VARIANT) -> dict:
+        board = known_variant(variant)
+        return {
+            "variant": board,
+            "players": database.leaderboard(min(max(limit, 1), 500), board),
+        }
+
+    @app.get("/api/matches")
+    def matches(limit: int = 20, variant: str = "") -> dict:
+        board = known_variant(variant) if variant else None
+        return {
+            "variant": board,
+            "matches": database.recent_matches(min(max(limit, 1), 200), board),
+        }
+
+    @app.get("/api/playoff")
+    def playoff(limit: int = 8, variant: str = DEFAULT_VARIANT) -> dict:
+        board = known_variant(variant)
+        return {
+            "variant": board,
+            "players": database.fewest_games(min(max(limit, 2), 64), board),
+        }
+
+    @app.get("/api/dispatches")
+    def dispatches(limit: int = 20) -> dict:
+        return {"dispatches": database.recent_dispatches(limit)}
+
+    @app.get("/api/players/{login}")
+    def player(login: str, variant: str = DEFAULT_VARIANT) -> dict:
+        board = known_variant(variant)
+        # A login may have played only on another board, so the 404 is decided
+        # by the whole record and not by the ladder that was asked for.
+        boards = database.player_boards(login)
+        if not boards:
+            raise HTTPException(status_code=404, detail=f"unknown player {login!r}")
+        return {
+            "login": login,
+            "variant": board,
+            "player": database.player(login, board),
+            "boards": boards,
+            "matches": database.player_matches(login, 20, board),
+        }
+
+    @app.post("/api/webhook/github")
+    async def github_webhook(request: Request, background: BackgroundTasks) -> dict:
+        body = await read_body_capped(request)
+        if not verify_delivery(
+            webhook_secret or "", body, request.headers.get("x-hub-signature-256")
+        ):
+            raise HTTPException(status_code=401, detail="bad webhook signature")
+
+        event = request.headers.get("x-github-event", "")
+        if event == "ping":
+            return {"ok": True, "pong": True}
+        if event != "pull_request":
+            return {"ok": True, "ignored": event}
+        if dispatcher is None:
+            raise HTTPException(
+                status_code=503, detail="ARENA_GITHUB_TOKEN is not configured"
+            )
+
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="invalid json") from exc
+
+        # Answer immediately; the dispatch happens after the response is sent so
+        # a slow GitHub API call cannot make the webhook time out.
+        delivery = request.headers.get("x-github-delivery", "")
+        background.add_task(
+            dispatcher.handle_safe, payload, delivery, str(payload.get("action", ""))
+        )
+        return {"ok": True, "queued": True}
+
+    @app.post("/api/dispatch/{pr_number}")
+    def force_dispatch(pr_number: int, request: Request) -> dict:
+        if dispatcher is None:
+            raise HTTPException(
+                status_code=503, detail="ARENA_GITHUB_TOKEN is not configured"
+            )
+        require_admin(request)
+        try:
+            dispatcher.client.dispatch(pr_number)
+        except GitHubError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        database.record_dispatch(
+            f"manual:match:{uuid.uuid4().hex}", pr_number, None, "manual", "dispatched", "admin"
+        )
+        return {"ok": True, "pr_number": pr_number}
+
+    @app.post("/api/tournament/{kind}")
+    def run_tournament(kind: str, request: Request) -> dict:
+        """Start the playoff or masters tournament. Nothing starts them on a timer."""
+        if dispatcher is None:
+            raise HTTPException(
+                status_code=503, detail="ARENA_GITHUB_TOKEN is not configured"
+            )
+        require_admin(request)
+        workflow = TOURNAMENTS.get(kind)
+        if workflow is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"unknown tournament {kind!r}; choose from {sorted(TOURNAMENTS)}",
+            )
+        try:
+            dispatcher.client.dispatch_workflow(workflow)
+        except GitHubError as exc:
+            database.record_dispatch(
+                f"manual:{kind}:{uuid.uuid4().hex}", 0, None, kind, "failed", str(exc)
+            )
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        database.record_dispatch(
+            f"manual:{kind}:{uuid.uuid4().hex}", 0, None, kind, "dispatched", "admin"
+        )
+        return {"ok": True, "tournament": kind, "workflow": workflow}
+
+    @app.get("/", response_class=HTMLResponse)
+    def leaderboard(variant: str = DEFAULT_VARIANT) -> str:
+        board = known_variant(variant)
+        return render(board, database.leaderboard(100, board), database.recent_matches(15, board))
+
+    @app.get("/player/{login}", response_class=HTMLResponse)
+    def player_page(login: str, variant: str = DEFAULT_VARIANT) -> HTMLResponse:
+        boards = database.player_boards(login)
+        if not boards:
+            return HTMLResponse(render_missing(login), status_code=404)
+        # A hand-edited query string should not 422 a page a person is reading;
+        # an unknown board simply means "no particular ladder on screen".
+        board = variant if variant in VARIANTS else DEFAULT_VARIANT
+        return HTMLResponse(
+            render_player(login, board, boards, database.player_matches(login, 25))
+        )
+
+    @app.get("/player")
+    def player_search(login: str = "") -> RedirectResponse:
+        """Behind the search box: canonicalise the URL, then let the page decide."""
+        wanted = login.strip()
+        if not wanted:
+            return RedirectResponse("/", status_code=303)
+        return RedirectResponse(f"/player/{quote(wanted)}", status_code=303)
+
+    return app
+
+
+def _player_link(login: str, variant: str | None = None) -> str:
+    target = f"/player/{quote(login)}"
+    if variant:
+        target += f"?variant={quote(variant)}"
+    return f"<a href='{html.escape(target)}'>{html.escape(login)}</a>"
+
+
+def _row(player: dict, rank: int, variant: str) -> str:
+    games = player["games"] or 0
+    win_rate = f"{player['wins'] / games * 100:.0f}%" if games else "-"
+    return (
+        "<tr>"
+        f"<td class='rank'>{rank}</td>"
+        f"<td class='login'>{_player_link(player['login'], variant)}</td>"
+        f"<td class='rating'>{player['rating']:.1f}</td>"
+        f"<td>{games}</td>"
+        f"<td>{player['wins']}</td>"
+        f"<td>{player['draws']}</td>"
+        f"<td>{player['losses']}</td>"
+        f"<td>{win_rate}</td>"
+        "</tr>"
+    )
+
+
+def _match(match: dict) -> str:
+    flag = "" if match["status"] == "ok" else f" <span class='tag'>{html.escape(match['reason'])}</span>"
+    return (
+        "<tr>"
+        f"<td>{html.escape(match['kind'])}</td>"
+        f"<td>{html.escape(match.get('variant') or DEFAULT_VARIANT)}</td>"
+        f"<td>{html.escape(match['challenger'])}</td>"
+        f"<td>{html.escape(match['opponent'])}</td>"
+        f"<td>{match['score']:.1f}</td>"
+        f"<td>{html.escape(match['recorded_at'][:10])}{flag}</td>"
+        "</tr>"
+    )
+
+
+def _tabs(current: str) -> str:
+    return "".join(
+        f"<a href='/?variant={html.escape(key)}'"
+        f"{' class=\"on\"' if key == current else ''}>"
+        f"{html.escape(VARIANT_LABELS.get(key, key))}</a>"
+        for key in VARIANTS
+    )
+
+
+def _board_row(board: dict, current: str) -> str:
+    games = board["games"] or 0
+    win_rate = f"{board['wins'] / games * 100:.0f}%" if games else "-"
+    label = html.escape(VARIANT_LABELS.get(board["variant"], board["variant"]))
+    if board["variant"] == current:
+        label = f"<strong>{label}</strong>"
+    last_played = (board["last_played"] or "-")[:10]
+    return (
+        "<tr>"
+        f"<td>{label}</td>"
+        f"<td class='rating'>{board['rating']:.1f}</td>"
+        f"<td>{board['rank']}</td>"
+        f"<td>{games}</td>"
+        f"<td>{board['wins']}</td>"
+        f"<td>{board['draws']}</td>"
+        f"<td>{board['losses']}</td>"
+        f"<td>{win_rate}</td>"
+        f"<td>{html.escape(last_played)}</td>"
+        "</tr>"
+    )
+
+
+def _player_match(match: dict, login: str) -> str:
+    """A match row from one player's side: the other name, and their points."""
+    opponent = match["opponent"] if match["challenger"] == login else match["challenger"]
+    flag = "" if match["status"] == "ok" else f" <span class='tag'>{html.escape(match['reason'])}</span>"
+    score = f"{match['points']:.1f}/{match['games']}" if match["games"] else "-"
+    return (
+        "<tr>"
+        f"<td>{html.escape(match['kind'])}</td>"
+        f"<td>{html.escape(match.get('variant') or DEFAULT_VARIANT)}</td>"
+        f"<td class='login'>{_player_link(opponent)}</td>"
+        f"<td>{score}</td>"
+        f"<td>{html.escape(match['recorded_at'][:10])}{flag}</td>"
+        "</tr>"
+    )
+
+
+def _tabs(current: str) -> str:
+    return "".join(
+        f"<a href='/?variant={html.escape(key)}'"
+        f"{' class=\"on\"' if key == current else ''}>"
+        f"{html.escape(VARIANT_LABELS.get(key, key))}</a>"
+        for key in VARIANTS
+    )
+
+
+def _find_form() -> str:
+    return (
+        "<form class='find' action='/player' method='get'>"
+        "<input name='login' placeholder='Look up a player' aria-label='Player login'"
+        " autocomplete='off' spellcheck='false'>"
+        "<button type='submit'>Find</button>"
+        "</form>"
+    )
+
+
+def render(variant: str, players: list[dict], matches: list[dict]) -> str:
+    rows = "".join(_row(p, i + 1, variant) for i, p in enumerate(players)) or (
+        "<tr><td colspan='8' class='empty'>no matches recorded yet</td></tr>"
+    )
+    recent = "".join(_match(m) for m in matches) or (
+        "<tr><td colspan='6' class='empty'>nothing played yet</td></tr>"
+    )
+    label = html.escape(VARIANT_LABELS.get(variant, variant))
+    return PAGE.format(
+        style=STYLE,
+        rows=rows,
+        recent=recent,
+        tabs=_tabs(variant),
+        find=_find_form(),
+        variant_label=label,
+    )
+
+
+def render_player(
+    login: str, current: str, boards: list[dict], matches: list[dict]
+) -> str:
+    rows = "".join(_board_row(board, current) for board in boards)
+    recent = "".join(_player_match(match, login) for match in matches) or (
+        "<tr><td colspan='5' class='empty'>no matches recorded yet</td></tr>"
+    )
+    games = sum(board["games"] or 0 for board in boards)
+    seen = min((b["first_seen"] for b in boards if b["first_seen"]), default="")
+    summary = f"{games} games recorded"
+    if seen:
+        summary += f" &middot; first seen {html.escape(seen[:10])}"
+    return PLAYER_PAGE.format(
+        style=STYLE,
+        login=html.escape(login),
+        summary=summary,
+        boards=rows,
+        recent=recent,
+        find=_find_form(),
+    )
+
+
+def render_missing(login: str) -> str:
+    return MISSING_PAGE.format(style=STYLE, login=html.escape(login), find=_find_form())
+
+
+# Shared by every page, so the templates below are formatted rather than
+# concatenated.  Kept as a plain string: braces in here survive .format().
+STYLE = """
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 2.5rem 1.25rem;
+    background: #0f1115; color: #e6e8ee;
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 1.5rem; margin: 0 0 .25rem; letter-spacing: -.01em; }
+  .sub { color: #8b93a7; margin: 0 0 1.5rem; font-size: .9rem; }
+  h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .12em;
+       color: #8b93a7; margin: 2.5rem 0 .75rem; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { font-size: .72rem; text-transform: uppercase; letter-spacing: .08em;
+       color: #8b93a7; text-align: right; padding: .5rem .6rem;
+       border-bottom: 1px solid #232838; font-weight: 600; }
+  th:nth-child(-n+2) { text-align: left; }
+  td { padding: .55rem .6rem; border-bottom: 1px solid #191d27; text-align: right; }
+  td:nth-child(-n+2) { text-align: left; }
+  table.cards th:nth-child(-n+2), table.cards td:nth-child(-n+2) { text-align: right; }
+  table.cards th:first-child, table.cards td:first-child { text-align: left; }
+  tbody tr:hover { background: #151922; }
+  .rank { color: #6b7385; width: 3ch; }
+  .login { font-weight: 600; }
+  .rating { color: #6ee7a8; font-weight: 600; }
+  .tag { background: #2a2130; color: #d8a6c8; border-radius: 4px;
+         padding: 0 .35rem; font-size: .72rem; }
+  .empty { color: #6b7385; text-align: center; padding: 2rem; }
+  a { color: #6ee7a8; text-decoration: none; }
+  td a { color: inherit; border-bottom: 1px dotted #3a4152; }
+  td a:hover { border-bottom-color: #6ee7a8; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .4rem; }
+  .tabs a { color: #8b93a7; text-decoration: none; font-size: .85rem;
+            padding: .3rem .7rem; border: 1px solid #232838; border-radius: 999px; }
+  .tabs a:hover { color: #e6e8ee; border-color: #3a4152; }
+  .tabs a.on { color: #0f1115; background: #6ee7a8; border-color: #6ee7a8;
+               font-weight: 600; }
+  .find { display: flex; gap: .45rem; margin: 0 0 2rem; }
+  .find input { flex: 0 1 15rem; padding: .45rem .65rem; font: inherit;
+                background: #151922; color: #e6e8ee;
+                border: 1px solid #232838; border-radius: 6px; }
+  .find input:focus { outline: none; border-color: #6ee7a8; }
+  .find button { padding: .45rem .85rem; font: inherit; font-weight: 600;
+                 color: #0f1115; background: #6ee7a8; border: 1px solid #6ee7a8;
+                 border-radius: 6px; cursor: pointer; }
+  .find button:hover { background: #8bf0bd; }
+  .back { font-size: .85rem; margin: 0 0 1rem; }
+"""
+
+
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gomoku CI League</title>
+<style>{style}</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Gomoku CI League</h1>
+  <p class="sub">Every pull request plays ten games per entry file. Ratings are Elo, K=16, starting at 1500, and each board has its own ladder.</p>
+
+  {find}
+
+  <nav class="tabs">{tabs}</nav>
+
+  <h2>Leaderboard &mdash; {variant_label}</h2>
+  <table>
+    <thead><tr>
+      <th>#</th><th>Player</th><th>Elo</th><th>Games</th>
+      <th>W</th><th>D</th><th>L</th><th>Win rate</th>
+    </tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+
+  <h2>Recent matches</h2>
+  <table>
+    <thead><tr>
+      <th>Kind</th><th>Board</th><th>Challenger</th><th>Opponent</th><th>Score</th><th>Date</th>
+    </tr></thead>
+    <tbody>{recent}</tbody>
+  </table>
+</div>
+</body>
+</html>
+"""
+
+
+PLAYER_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{login} &middot; Gomoku CI League</title>
+<style>{style}</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="back"><a href="/">&larr; Leaderboard</a></p>
+  <h1>{login}</h1>
+  <p class="sub">{summary}</p>
+
+  {find}
+
+  <h2>Ladders</h2>
+  <table class="cards">
+    <thead><tr>
+      <th>Board</th><th>Elo</th><th>Rank</th><th>Games</th>
+      <th>W</th><th>D</th><th>L</th><th>Win rate</th><th>Last played</th>
+    </tr></thead>
+    <tbody>{boards}</tbody>
+  </table>
+
+  <h2>Recent matches</h2>
+  <table>
+    <thead><tr>
+      <th>Kind</th><th>Board</th><th>Opponent</th><th>Score</th><th>Date</th>
+    </tr></thead>
+    <tbody>{recent}</tbody>
+  </table>
+</div>
+</body>
+</html>
+"""
+
+
+MISSING_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>No such player &middot; Gomoku CI League</title>
+<style>{style}</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="back"><a href="/">&larr; Leaderboard</a></p>
+  <h1>No such player</h1>
+  <p class="sub"><strong>{login}</strong> has no recorded league match.</p>
+
+  {find}
+</div>
+</body>
+</html>
+"""
+
+
+def build_from_env() -> FastAPI:
+    """Assemble the app from environment variables (the container entry point).
+
+    Deliberately a factory rather than a module-level singleton: importing this
+    module must not create a database file as a side effect.  Uvicorn is started
+    with ``--factory``.
+    """
+    audience = os.environ.get("ARENA_OIDC_AUDIENCE", "gomoku-league")
+    repository = os.environ.get("ARENA_REPOSITORY", "")
+    oidc = None
+    if repository:
+        workflow_prefix = os.environ.get(
+            "ARENA_WORKFLOW_PREFIX",
+            f"{repository}/.github/workflows/",
+        )
+        oidc = GitHubOIDC(audience, repository, workflow_prefix)
+
+    ref = os.environ.get("ARENA_REPO_REF", "main")
+    token = os.environ.get("ARENA_GITHUB_TOKEN", "")
+    github = None
+    if token and repository:
+        github = GitHubClient(
+            token,
+            repository,
+            workflow_file=os.environ.get("ARENA_WORKFLOW_FILE", "arena.yml"),
+            ref=ref,
+        )
+
+    return create_app(
+        db_path=os.environ.get("ARENA_DB", "arena.db"),
+        oidc=oidc,
+        hmac_secret=os.environ.get("ARENA_HMAC_KEY"),
+        github=github,
+        webhook_secret=os.environ.get("ARENA_WEBHOOK_SECRET"),
+        admin_token=os.environ.get("ARENA_ADMIN_TOKEN"),
+        default_branch=ref,
+    )
