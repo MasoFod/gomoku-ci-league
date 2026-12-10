@@ -1,31 +1,38 @@
 """MasoFod's player, on whichever board the referee announces.
 
-Shape-based heuristic.  Every empty point is scored twice: once as if we played
-there, once as if the opponent did.  Runs are graded by length *and* by how many
-open ends they still have, so a live three outranks a dead three and a live four
-outranks everything except an immediate five.
+Search-based heuristic.  Every empty point near a stone is ordered by the shapes
+the move would build for us and for the opponent, then a depth-limited negamax
+with alpha-beta pruning plays the top handful of those points.  The referee's
+win rule -- and, under renju, the forbidden-move rule -- is applied inside the
+search, so a win in two, the right block, and a double threat are found rather
+than guessed from a single static score.
 
 Board size and rule set arrive in the ``start`` line, so this one program plays
-15x15 and 20x20, free-style and renju.  Under renju, black first checks that a
-candidate is not a forbidden move -- six in a row, a second four or a second
-open three -- with the same definitions the referee applies.
+15x15 and 20x20, free-style and renju.  Under renju, black candidates are
+filtered with the same forbidden test the referee applies: six in a row, a
+second four, or a second open three.  A stone that makes exactly five wins even
+when it would be forbidden in another direction, which is why the five check is
+made before the overline and double-threat counts.
 
-Deterministic: ties break toward the centre, then by scan order, so a match can
-be replayed from the same move list.
+Candidate order is fixed and ties break toward the centre and then by scan order.
+The search deepens one ply at a time under a conservative per-move clock, so a
+loaded host plays the deepest move it can finish instead of losing on time; a
+position that fits comfortably in that budget is searched to the same depth every
+time, which keeps a replayed game faithful in practice.
 """
 
 import sys
+import time
 
 SIZE = 15
 RENJU = False
 CENTRE = 7
 WIN = 5
+BLACK = 1
+WHITE = 2
 DIRECTIONS = ((1, 0), (0, 1), (1, 1), (1, -1))
-# How many of the best points are tested against the renju restrictions before
-# the program settles for one anyway.  A player with no legal move in its top
-# handful is losing the game regardless of which stone it picks.
-RENJU_CHECKS = 24
 
+# Shape weights used to order candidate moves.
 FIVE = 1_000_000
 OPEN_FOUR = 50_000
 CLOSED_FOUR = 10_000
@@ -34,8 +41,503 @@ CLOSED_THREE = 500
 OPEN_TWO = 100
 CLOSED_TWO = 10
 
-# Slightly favouring our own shapes breaks the symmetry of mirror openings.
+# How much a shape of ours is worth relative to the same shape for the
+# opponent.  Slightly above one breaks the symmetry of mirror openings.
 ATTACK_WEIGHT = 1.15
+
+# Leaf evaluation scans every five-cell window on the board and scores it by how
+# many stones one colour has there; a window holding both colours scores zero.
+WINDOW_SCORE = (0, 1, 12, 120, 1_200, 120_000)
+WIN_SCORE = 10_000_000
+
+# Top-K candidate moves at each ply of the search, and the deepest ply the
+# iterative deepening will try.  The 20x20 board has far more points around each
+# stone, so it gets one ply less.
+SEARCH_BRANCH = (14, 10, 8, 6, 6)
+SEARCH_DEPTH = 6
+BIG_DEPTH = 5
+RADIUS = 2
+
+# Clock.  The referee gives each side a 30 s bank for its own moves, and a single
+# move must answer within 1 s.  The bot keeps its own running total, stays a few
+# seconds short of the bank, and spends at most ``MOVE_BUDGET`` on a move; the
+# share of what is left shrinks automatically if a game runs long.
+MOVE_BUDGET = 0.8
+BANK_GUARD = 26.5
+SPENT = 0.0
+DEADLINE = 0.0
+
+# Board state, set up by ``prepare`` once the referee announces the variant.
+CELLS = []
+NCOUNT = []
+NEAR = []
+CELL_LINES = []
+LINE_WINDOWS = []
+LINE_CACHE = []
+TOTAL = [0, 0, 0]
+FOURS = [0, 0, 0]
+CELL_COUNT = 0
+
+
+# --------------------------------------------------------------- board helpers
+
+
+def line_value(run, open_ends):
+    if run >= WIN:
+        return FIVE
+    if run == 4:
+        return OPEN_FOUR if open_ends == 2 else CLOSED_FOUR
+    if run == 3:
+        return OPEN_THREE if open_ends == 2 else CLOSED_THREE
+    if run == 2:
+        return OPEN_TWO if open_ends == 2 else CLOSED_TWO
+    return 1
+
+
+def run_length(c, colour, dx, dy):
+    """Length of the run of ``colour`` through ``c`` along one direction."""
+    x, y = c % SIZE, c // SIZE
+    total = 1
+    for sign in (1, -1):
+        cx, cy = x + dx * sign, y + dy * sign
+        while 0 <= cx < SIZE and 0 <= cy < SIZE and CELLS[cy * SIZE + cx] == colour:
+            total += 1
+            cx += dx * sign
+            cy += dy * sign
+    return total
+
+
+def wins(c, colour):
+    """Would the stone just placed at ``c`` complete a winning run?"""
+    runs = [run_length(c, colour, dx, dy) for dx, dy in DIRECTIONS]
+    if RENJU and colour == BLACK:
+        return WIN in runs
+    return max(runs) >= WIN
+
+
+def span_run(x, y, colour, dx, dy):
+    """Inclusive step range ``[lo, hi]`` of the run of ``colour`` through x, y."""
+    lo = 0
+    hi = 0
+    while True:
+        cx, cy = x + dx * (lo - 1), y + dy * (lo - 1)
+        if not (0 <= cx < SIZE and 0 <= cy < SIZE):
+            break
+        if CELLS[cy * SIZE + cx] != colour:
+            break
+        lo -= 1
+    while True:
+        cx, cy = x + dx * (hi + 1), y + dy * (hi + 1)
+        if not (0 <= cx < SIZE and 0 <= cy < SIZE):
+            break
+        if CELLS[cy * SIZE + cx] != colour:
+            break
+        hi += 1
+    return lo, hi
+
+
+def five_points(c, dx, dy, colour):
+    """Is there an empty point nearby that would make exactly five through c?"""
+    x, y = c % SIZE, c // SIZE
+    for step in range(-(WIN - 1), WIN):
+        if step == 0:
+            continue
+        px, py = x + dx * step, y + dy * step
+        if not (0 <= px < SIZE and 0 <= py < SIZE):
+            continue
+        p = py * SIZE + px
+        if CELLS[p]:
+            continue
+        CELLS[p] = colour
+        lo, hi = span_run(px, py, colour, dx, dy)
+        CELLS[p] = 0
+        if hi - lo + 1 == WIN and lo <= -step <= hi:
+            return True
+    return False
+
+
+def open_four_points(c, dx, dy, colour):
+    """Is there an empty point nearby that would make a four open at both ends?"""
+    x, y = c % SIZE, c // SIZE
+    for step in range(-(WIN - 1), WIN):
+        if step == 0:
+            continue
+        px, py = x + dx * step, y + dy * step
+        if not (0 <= px < SIZE and 0 <= py < SIZE):
+            continue
+        p = py * SIZE + px
+        if CELLS[p]:
+            continue
+        CELLS[p] = colour
+        lo, hi = span_run(px, py, colour, dx, dy)
+        e1x, e1y = px + dx * (lo - 1), py + dy * (lo - 1)
+        e2x, e2y = px + dx * (hi + 1), py + dy * (hi + 1)
+        both_open = (
+            0 <= e1x < SIZE
+            and 0 <= e1y < SIZE
+            and CELLS[e1y * SIZE + e1x] == 0
+            and 0 <= e2x < SIZE
+            and 0 <= e2y < SIZE
+            and CELLS[e2y * SIZE + e2x] == 0
+        )
+        CELLS[p] = 0
+        if both_open and hi - lo + 1 == WIN - 1 and lo <= -step <= hi:
+            return True
+    return False
+
+
+def is_forbidden_move(c):
+    """Would a black stone at ``c`` break a renju restriction?
+
+    Mirrors the referee: an exact five is judged before the restrictions, so a
+    winning stone is never refused; only after that are overline and the double
+    four/three counted.
+    """
+    if not RENJU or CELLS[c] != 0:
+        return False
+    CELLS[c] = BLACK
+    try:
+        runs = [run_length(c, BLACK, dx, dy) for dx, dy in DIRECTIONS]
+        if WIN in runs:
+            return False
+        if max(runs) > WIN:
+            return True
+        fours = threes = 0
+        for dx, dy in DIRECTIONS:
+            if five_points(c, dx, dy, BLACK):
+                fours += 1
+            elif open_four_points(c, dx, dy, BLACK):
+                threes += 1
+        return fours >= 2 or threes >= 2
+    finally:
+        CELLS[c] = 0
+
+
+def shape_value(c, colour):
+    """Score the shapes a stone of ``colour`` at ``c`` would connect."""
+    x, y = c % SIZE, c // SIZE
+    total = 0
+    for dx, dy in DIRECTIONS:
+        run = 1
+        open_ends = 0
+        for sign in (1, -1):
+            cx, cy = x + dx * sign, y + dy * sign
+            while (
+                0 <= cx < SIZE
+                and 0 <= cy < SIZE
+                and CELLS[cy * SIZE + cx] == colour
+            ):
+                run += 1
+                cx += dx * sign
+                cy += dy * sign
+            if 0 <= cx < SIZE and 0 <= cy < SIZE and CELLS[cy * SIZE + cx] == 0:
+                open_ends += 1
+        total += line_value(run, open_ends)
+    return total
+
+
+# ------------------------------------------------------------- static evaluation
+
+
+def line_scores(lid):
+    """Score one full line for black and white, plus its four-window counts.
+
+    A window containing both colours is dead and scores nothing.  The four-window
+    count is what lets the search see an immediate win: a clean window of four
+    stones plus one empty point means that empty point completes five.
+    """
+    black = white = 0
+    black_fours = white_fours = 0
+    for window in LINE_WINDOWS[lid]:
+        mine = other = 0
+        for c in window:
+            value = CELLS[c]
+            if value == BLACK:
+                mine += 1
+            elif value == WHITE:
+                other += 1
+        if mine and other:
+            continue
+        if mine:
+            black += WINDOW_SCORE[mine]
+            if mine == 4:
+                black_fours += 1
+        elif other:
+            white += WINDOW_SCORE[other]
+            if other == 4:
+                white_fours += 1
+    return black, white, black_fours, white_fours
+
+
+def make(c, colour):
+    """Place a stone, updating the incremental score; return undo information."""
+    saved = []
+    for lid in CELL_LINES[c]:
+        a, b, fa, fb = LINE_CACHE[lid]
+        saved.append((lid, a, b, fa, fb))
+        TOTAL[BLACK] -= a
+        TOTAL[WHITE] -= b
+        FOURS[BLACK] -= fa
+        FOURS[WHITE] -= fb
+    CELLS[c] = colour
+    for lid in CELL_LINES[c]:
+        a, b, fa, fb = line_scores(lid)
+        LINE_CACHE[lid] = (a, b, fa, fb)
+        TOTAL[BLACK] += a
+        TOTAL[WHITE] += b
+        FOURS[BLACK] += fa
+        FOURS[WHITE] += fb
+    for q in NEAR[c]:
+        NCOUNT[q] += 1
+    return saved
+
+
+def unmake(c, saved):
+    CELLS[c] = 0
+    for lid, a0, b0, fa0, fb0 in saved:
+        a, b, fa, fb = LINE_CACHE[lid]
+        TOTAL[BLACK] += a0 - a
+        TOTAL[WHITE] += b0 - b
+        FOURS[BLACK] += fa0 - fa
+        FOURS[WHITE] += fb0 - fb
+        LINE_CACHE[lid] = (a0, b0, fa0, fb0)
+    for q in NEAR[c]:
+        NCOUNT[q] -= 1
+
+
+def evaluate(turn):
+    """Static score from the point of view of ``turn``.
+
+    A clean four-window for the side to move is an immediate win, which is the
+    cheap way to stop the horizon from hiding a five.  Black on a renju board is
+    excluded because its four-window may only become an overline.
+    """
+    if FOURS[turn] and not (RENJU and turn == BLACK):
+        return WIN_SCORE
+    return TOTAL[turn] - TOTAL[3 - turn]
+
+
+def recount():
+    """Rebuild every cache from ``CELLS``; used after the opening is placed."""
+    TOTAL[BLACK] = TOTAL[WHITE] = 0
+    FOURS[BLACK] = FOURS[WHITE] = 0
+    for lid in range(len(LINE_WINDOWS)):
+        a, b, fa, fb = line_scores(lid)
+        LINE_CACHE[lid] = (a, b, fa, fb)
+        TOTAL[BLACK] += a
+        TOTAL[WHITE] += b
+        FOURS[BLACK] += fa
+        FOURS[WHITE] += fb
+    for c in range(CELL_COUNT):
+        NCOUNT[c] = 0
+    for c in range(CELL_COUNT):
+        if CELLS[c]:
+            for q in NEAR[c]:
+                NCOUNT[q] += 1
+
+
+# ---------------------------------------------------------------------- search
+
+
+def priority(c, turn):
+    """Ordering score: what this stone builds for us and denies the opponent."""
+    attack = shape_value(c, turn)
+    defence = shape_value(c, 3 - turn)
+    x, y = c % SIZE, c // SIZE
+    centre = CENTRE - (abs(x - CENTRE) + abs(y - CENTRE)) // 2
+    return attack * ATTACK_WEIGHT + defence + centre
+
+
+def ordered_moves(turn, limit):
+    """The best ``limit`` legal points, ordered deterministically."""
+    ranked = []
+    for c in range(CELL_COUNT):
+        if CELLS[c] == 0 and NCOUNT[c] > 0:
+            ranked.append((priority(c, turn), c))
+    if not ranked:
+        centre = CENTRE * SIZE + CENTRE
+        if CELLS[centre] == 0:
+            return [centre]
+        for c in range(CELL_COUNT):
+            if CELLS[c] == 0:
+                return [c]
+        return []
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+
+    if RENJU and turn == BLACK:
+        moves = []
+        for _, c in ranked:
+            if is_forbidden_move(c):
+                continue
+            moves.append(c)
+            if len(moves) >= limit:
+                return moves
+        if moves:
+            return moves
+        # Every nearby point is forbidden; a distant point may still be legal.
+        for c in range(CELL_COUNT):
+            if CELLS[c] == 0 and not is_forbidden_move(c):
+                return [c]
+        return []
+    return [c for _, c in ranked[:limit]]
+
+
+class _Abort(Exception):
+    """Raised inside the search when the per-move clock is exhausted."""
+
+
+def negamax(turn, depth, ply, alpha, beta):
+    if time.monotonic() > DEADLINE:
+        raise _Abort
+    if depth <= 0:
+        return evaluate(turn)
+    limit = SEARCH_BRANCH[ply] if ply < len(SEARCH_BRANCH) else SEARCH_BRANCH[-1]
+    moves = ordered_moves(turn, limit)
+    if not moves:
+        return 0
+    best = -WIN_SCORE
+    for c in moves:
+        saved = make(c, turn)
+        try:
+            if wins(c, turn):
+                return WIN_SCORE - ply
+            value = -negamax(3 - turn, depth - 1, ply + 1, -beta, -alpha)
+        finally:
+            unmake(c, saved)
+        if value > best:
+            best = value
+            if value > alpha:
+                alpha = value
+                if alpha >= beta:
+                    break
+    return best
+
+
+def root_search(me, depth):
+    """Search every root move to ``depth``; raise ``_Abort`` when time runs out.
+
+    Returning only after the whole root list has been scored is what makes the
+    iterative deepening safe: a ply cut short mid-list is discarded rather than
+    leaving a half-compared choice.
+    """
+    moves = ordered_moves(me, SEARCH_BRANCH[0])
+    best_move = moves[0]
+    best_value = -WIN_SCORE
+    alpha = -WIN_SCORE
+    for c in moves:
+        if time.monotonic() > DEADLINE:
+            raise _Abort
+        saved = make(c, me)
+        try:
+            if wins(c, me):
+                return c, WIN_SCORE
+            value = -negamax(3 - me, depth - 1, 1, -WIN_SCORE, -alpha)
+        finally:
+            unmake(c, saved)
+        if value > best_value:
+            best_value = value
+            best_move = c
+            if value > alpha:
+                alpha = value
+    return best_move, best_value
+
+
+def choose_move(me):
+    """Win at once if possible, otherwise the deepest move the clock allows."""
+    global DEADLINE, SPENT
+
+    started = time.monotonic()
+    moves = ordered_moves(me, SEARCH_BRANCH[0])
+    if not moves:
+        return None
+
+    for c in moves:
+        saved = make(c, me)
+        try:
+            if wins(c, me):
+                SPENT += time.monotonic() - started
+                return c
+        finally:
+            unmake(c, saved)
+
+    remaining = BANK_GUARD - SPENT
+    if remaining > 4.0 * MOVE_BUDGET:
+        budget = MOVE_BUDGET
+    else:
+        budget = max(0.02, remaining / 4.0)
+    DEADLINE = started + budget
+
+    max_depth = SEARCH_DEPTH if SIZE <= 15 else BIG_DEPTH
+    best = moves[0]
+    previous = 0.0
+    for depth in range(1, max_depth + 1):
+        now = time.monotonic()
+        # Branching grows a few hundred percent per ply; do not start a ply that
+        # the remaining budget cannot plausibly finish, or the time is wasted.
+        if depth > 1 and (now - started) + previous * 3.0 > budget:
+            break
+        try:
+            move, value = root_search(me, depth)
+        except _Abort:
+            break
+        previous = time.monotonic() - now
+        best = move
+        if value >= WIN_SCORE - depth:
+            break
+    SPENT += time.monotonic() - started
+    return best
+
+
+# ------------------------------------------------------------------------- setup
+
+
+def prepare(size):
+    global SIZE, CELL_COUNT, CELLS, NCOUNT, NEAR, CELL_LINES
+    global LINE_WINDOWS, LINE_CACHE, TOTAL, FOURS
+
+    SIZE = size
+    CELL_COUNT = size * size
+    CELLS = [0] * CELL_COUNT
+    NCOUNT = [0] * CELL_COUNT
+    TOTAL = [0, 0, 0]
+    FOURS = [0, 0, 0]
+    CELL_LINES = [[] for _ in range(CELL_COUNT)]
+    LINE_WINDOWS = []
+
+    for dx, dy in DIRECTIONS:
+        for y in range(size):
+            for x in range(size):
+                px, py = x - dx, y - dy
+                if 0 <= px < size and 0 <= py < size:
+                    continue
+                lid = len(LINE_WINDOWS)
+                cells = []
+                cx, cy = x, y
+                while 0 <= cx < size and 0 <= cy < size:
+                    c = cy * size + cx
+                    cells.append(c)
+                    CELL_LINES[c].append(lid)
+                    cx += dx
+                    cy += dy
+                LINE_WINDOWS.append(
+                    [tuple(cells[i : i + WIN]) for i in range(len(cells) - WIN + 1)]
+                )
+
+    LINE_CACHE = [(0, 0, 0, 0) for _ in LINE_WINDOWS]
+
+    NEAR = [[] for _ in range(CELL_COUNT)]
+    for y in range(size):
+        for x in range(size):
+            c = y * size + x
+            near = []
+            for yy in range(max(0, y - RADIUS), min(size, y + RADIUS + 1)):
+                for xx in range(max(0, x - RADIUS), min(size, x + RADIUS + 1)):
+                    if xx != x or yy != y:
+                        near.append(yy * size + xx)
+            NEAR[c] = near
+
+
+# ----------------------------------------------------------------------- input
 
 
 def read_move():
@@ -77,145 +579,6 @@ def read_opening(colour, mine, theirs):
     return True
 
 
-def in_bounds(x, y):
-    return 0 <= x < SIZE and 0 <= y < SIZE
-
-
-def line_value(run, open_ends):
-    if run >= WIN:
-        return FIVE
-    if run == 4:
-        return OPEN_FOUR if open_ends == 2 else CLOSED_FOUR
-    if run == 3:
-        return OPEN_THREE if open_ends == 2 else CLOSED_THREE
-    if run == 2:
-        return OPEN_TWO if open_ends == 2 else CLOSED_TWO
-    return 1
-
-
-def shape_score(stones, occupied, x, y, dx, dy):
-    """Value of the line through (x, y) if a stone of ``stones`` were there."""
-    run = 1
-    open_ends = 0
-    for sign in (1, -1):
-        cx, cy = x + dx * sign, y + dy * sign
-        while in_bounds(cx, cy) and (cx, cy) in stones:
-            run += 1
-            cx += dx * sign
-            cy += dy * sign
-        if in_bounds(cx, cy) and (cx, cy) not in occupied:
-            open_ends += 1
-    return line_value(run, open_ends)
-
-
-def score_point(mine, theirs, occupied, x, y):
-    attack = 0
-    defence = 0
-    for dx, dy in DIRECTIONS:
-        attack += shape_score(mine, occupied, x, y, dx, dy)
-        defence += shape_score(theirs, occupied, x, y, dx, dy)
-    # The centre bonus never outweighs a real shape; it only settles ties.
-    centre = CENTRE - (abs(x - CENTRE) + abs(y - CENTRE)) // 2
-    return attack * ATTACK_WEIGHT + defence + centre
-
-
-def span(stones, x, y, dx, dy):
-    """Inclusive step range ``[lo, hi]`` of the run of ``stones`` through (x, y)."""
-    lo = 0
-    while in_bounds(x + dx * (lo - 1), y + dy * (lo - 1)) and (
-        x + dx * (lo - 1),
-        y + dy * (lo - 1),
-    ) in stones:
-        lo -= 1
-    hi = 0
-    while in_bounds(x + dx * (hi + 1), y + dy * (hi + 1)) and (
-        x + dx * (hi + 1),
-        y + dy * (hi + 1),
-    ) in stones:
-        hi += 1
-    return lo, hi
-
-
-def neighbours(x, y, dx, dy):
-    for step in range(-(WIN - 1), WIN):
-        if step == 0:
-            continue
-        px, py = x + dx * step, y + dy * step
-        if in_bounds(px, py):
-            yield step, px, py
-
-
-def completion_points(stones, occupied, x, y, dx, dy):
-    """Empty points nearby whose stone would make exactly five through (x, y)."""
-    found = []
-    for step, px, py in neighbours(x, y, dx, dy):
-        if (px, py) in occupied:
-            continue
-        lo, hi = span(stones | {(px, py)}, px, py, dx, dy)
-        if hi - lo + 1 == WIN and lo <= -step <= hi:
-            found.append((px, py))
-    return found
-
-
-def open_four_points(stones, occupied, x, y, dx, dy):
-    """Empty points nearby whose stone would make a four open at both ends."""
-    found = []
-    for step, px, py in neighbours(x, y, dx, dy):
-        if (px, py) in occupied:
-            continue
-        lo, hi = span(stones | {(px, py)}, px, py, dx, dy)
-        if hi - lo + 1 != WIN - 1 or not lo <= -step <= hi:
-            continue
-        ends = (
-            (px + dx * (lo - 1), py + dy * (lo - 1)),
-            (px + dx * (hi + 1), py + dy * (hi + 1)),
-        )
-        if all(in_bounds(ex, ey) and (ex, ey) not in occupied for ex, ey in ends):
-            found.append((px, py))
-    return found
-
-
-def is_forbidden(mine, theirs, x, y):
-    """Would this black stone break a renju restriction?"""
-    trial = mine | {(x, y)}
-    occupied = trial | theirs
-    for dx, dy in DIRECTIONS:
-        lo, hi = span(trial, x, y, dx, dy)
-        if hi - lo + 1 > WIN:
-            return True
-    fours = threes = 0
-    for dx, dy in DIRECTIONS:
-        if completion_points(trial, occupied, x, y, dx, dy):
-            fours += 1
-        elif open_four_points(trial, occupied, x, y, dx, dy):
-            threes += 1
-    return fours >= 2 or threes >= 2
-
-
-def best_move(mine, theirs, guard):
-    occupied = mine | theirs
-    if not occupied:
-        return CENTRE, CENTRE
-
-    ranked = []
-    for x in range(SIZE):
-        for y in range(SIZE):
-            if (x, y) in occupied:
-                continue
-            ranked.append((score_point(mine, theirs, occupied, x, y), (x, y)))
-    if not ranked:
-        return None
-    # Stable sort: equal scores keep scan order, which is what makes the program
-    # deterministic.  The centre is already folded into the score.
-    ranked.sort(key=lambda item: -item[0])
-
-    for _, (x, y) in ranked[:RENJU_CHECKS]:
-        if guard and is_forbidden(mine, theirs, x, y):
-            continue
-        return x, y
-    return ranked[0][1]
-
-
 def main():
     first = sys.stdin.readline()
     if not first:
@@ -225,31 +588,38 @@ def main():
         return
 
     colour, size, rule = header[1], header[2], header[3]
-    global SIZE, RENJU, CENTRE
+    global RENJU, CENTRE
     try:
-        SIZE = int(size)
+        board_size = int(size)
     except ValueError:
         return
     RENJU = rule == "renju"
-    CENTRE = (SIZE - 1) // 2
-    guard = RENJU and colour == "black"
+    CENTRE = (board_size - 1) // 2
+    prepare(board_size)
 
+    me = BLACK if colour == "black" else WHITE
     mine, theirs = set(), set()
     if not read_opening(colour, mine, theirs):
         return
+    for x, y in mine:
+        CELLS[y * SIZE + x] = me
+    for x, y in theirs:
+        CELLS[y * SIZE + x] = 3 - me
+    recount()
+
     while True:
         move = read_move()
         if move is None:
             return
         x, y = move
         if x >= 0:
-            theirs.add((x, y))
+            make(y * SIZE + x, 3 - me)
 
-        chosen = best_move(mine, theirs, guard)
+        chosen = choose_move(me)
         if chosen is None:
             return
-        mine.add(chosen)
-        sys.stdout.write(str(chosen[0]) + " " + str(chosen[1]) + "\n")
+        make(chosen, me)
+        sys.stdout.write(str(chosen % SIZE) + " " + str(chosen // SIZE) + "\n")
         sys.stdout.flush()
 
 
