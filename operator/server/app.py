@@ -621,11 +621,20 @@ STYLE = """
                  border-radius: 6px; cursor: pointer; }
   .find button:hover { background: #8bf0bd; }
   .back { font-size: .85rem; margin: 0 0 1rem; }
-  .top { display: flex; flex-wrap: wrap; gap: .9rem 1.5rem;
-         justify-content: space-between; align-items: flex-start;
+  /* Two columns, not a wrapping flex row: a long subtitle (the English one is
+     twice the width of the Chinese one) used to push the action group onto a
+     second line, where space-between left it under the title instead of at the
+     top right.  The title column shrinks and wraps; the buttons never move. */
+  .top { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+         gap: .9rem 1.5rem; align-items: start;
          margin: 0 0 1.8rem; }
   .top .sub { margin: 0; }
-  .actions { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }
+  .actions { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center;
+             justify-content: flex-end; }
+  @media (max-width: 640px) {
+    .top { grid-template-columns: minmax(0, 1fr); }
+    .actions { justify-content: flex-start; }
+  }
   .actions .btn { font-size: .8rem; color: #e6e8ee; padding: .35rem .7rem;
                   border: 1px solid #232838; border-radius: 6px; }
   .actions .btn:hover { color: #6ee7a8; border-color: #6ee7a8; }
