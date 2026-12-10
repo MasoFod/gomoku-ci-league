@@ -47,6 +47,24 @@ DEFAULT_LANG = "zh"
 
 PROJECT_URL = "https://github.com/MasoFod/gomoku-ci-league"
 HOME_URL = "https://masofod.top"
+BLOG_URL = "https://blog.masofod.top"
+
+# Outbound links to the author's sites carry a campaign tag so the other side
+# can tell a league visit from a direct one.
+TRACKING_QUERY = "utm_source=gomoku-ci-league&utm_medium=referral"
+
+GITHUB_ICON = (
+    "<svg viewBox='0 0 16 16' aria-hidden='true' focusable='false'>"
+    "<path d='M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38"
+    " 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13"
+    "-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66"
+    ".07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15"
+    "-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27"
+    ".68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12"
+    ".51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48"
+    " 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8"
+    "c0-4.42-3.58-8-8-8z'/></svg>"
+)
 
 # Every human-readable string in the three page templates.  Names, board labels
 # and timestamps never live here: they are the same in both languages.
@@ -57,6 +75,7 @@ TEXT = {
         "sub": "每个 PR 都会为每个入口文件打十局。等级分使用 Elo，K=16，初始 1500，每个棋盘独立排行。",
         "repo": "项目地址",
         "home": "个人主页",
+        "blog": "个人博客",
         "search_label": "玩家登录名",
         "search_placeholder": "输入 GitHub 登录名",
         "find": "查找",
@@ -91,6 +110,7 @@ TEXT = {
         "sub": "Every pull request plays ten games per entry file. Ratings are Elo, K=16, starting at 1500, and each board has its own ladder.",
         "repo": "Repository",
         "home": "Homepage",
+        "blog": "Blog",
         "search_label": "Player login",
         "search_placeholder": "Look up a player",
         "find": "Find",
@@ -391,8 +411,14 @@ def _query(lang: str, variant: str | None = None) -> str:
     return "?" + "&".join(parts) if parts else ""
 
 
+def _tracked(url: str) -> str:
+    """Append the campaign tag to an outbound link, keeping any existing query."""
+    separator = "&" if "?" in url else "?"
+    return url + separator + TRACKING_QUERY
+
+
 def _actions(lang: str, path: str, variant: str | None = None) -> str:
-    """Repository, homepage and the language switch, shared by every page."""
+    """Repository, author links and the language switch, shared by every page."""
     t = _text(lang)
     langs = "".join(
         f"<a href='{html.escape(path + _query(code, variant))}'"
@@ -400,8 +426,12 @@ def _actions(lang: str, path: str, variant: str | None = None) -> str:
         for code, label in LANGS
     )
     return (
-        f"<a class='btn' href='{PROJECT_URL}' target='_blank' rel='noopener'>{html.escape(t['repo'])}</a>"
-        f"<a class='btn' href='{HOME_URL}' target='_blank' rel='noopener'>{html.escape(t['home'])}</a>"
+        f"<a class='btn' href='{PROJECT_URL}' target='_blank' rel='noopener'>"
+        f"{GITHUB_ICON}{html.escape(t['repo'])}</a>"
+        f"<a class='btn' href='{html.escape(_tracked(HOME_URL))}' target='_blank'"
+        f" rel='noopener'>{html.escape(t['home'])}</a>"
+        f"<a class='btn' href='{html.escape(_tracked(BLOG_URL))}' target='_blank'"
+        f" rel='noopener'>{html.escape(t['blog'])}</a>"
         f"<span class='langs'>{langs}</span>"
     )
 
@@ -635,9 +665,11 @@ STYLE = """
     .top { grid-template-columns: minmax(0, 1fr); }
     .actions { justify-content: flex-start; }
   }
-  .actions .btn { font-size: .8rem; color: #e6e8ee; padding: .35rem .7rem;
+  .actions .btn { display: inline-flex; align-items: center; gap: .35rem;
+                  font-size: .8rem; color: #e6e8ee; padding: .35rem .7rem;
                   border: 1px solid #232838; border-radius: 6px; }
   .actions .btn:hover { color: #6ee7a8; border-color: #6ee7a8; }
+  .actions .btn svg { width: 14px; height: 14px; flex: none; fill: currentColor; }
   .langs { display: inline-flex; border: 1px solid #232838; border-radius: 6px;
            overflow: hidden; }
   .langs a { font-size: .78rem; padding: .35rem .6rem; color: #8b93a7; }
