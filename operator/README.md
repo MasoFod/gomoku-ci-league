@@ -31,8 +31,8 @@ the checkout.  The branch is rewritten as a single orphan commit each time, so
 it never grows a history.
 
 Why: `GET /api/rankings` from a runner arrives through whatever proxy sits in
-front of the league and was answered with 403 often enough that the opponent
-draw silently degraded.  `data` never appears in a pull request, and the API
+front of the league, and that proxy answers the default `Python-urllib`
+signature with 403.  `data` never appears in a pull request, and the API
 endpoint stays as the fallback for a checkout that has no snapshot yet.
 
 ## Running it
@@ -56,6 +56,28 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 uvicorn server.app:build_from_env --factory --port 8000
 ```
+
+## Deploying
+
+The host runs a plain copy of this directory, so `deploy.sh` is how code gets
+there:
+
+```bash
+./deploy.sh --dry-run   # list the differences first
+./deploy.sh
+```
+
+It backs up `server/`, `docker-compose.yml` and `.env` to
+`~/gomoku-backup-<stamp>.tgz`, syncs as a tar stream over ssh (the host needs no
+rsync), adds `ARENA_SNAPSHOT_BRANCH` when missing, rebuilds the container, and
+then checks `/healthz`, `/api/rankings`, and that an unsigned `/api/results`
+still answers 401.  On failure it shows the container state and logs and prints
+the rollback command.
+
+Host and directory default to `san-jose:~/gomoku`; override with `--host` /
+`--dir` or `ARENA_DEPLOY_HOST` / `ARENA_DEPLOY_DIR`.  `.env`,
+`docker-compose.yml.bak` and the `arena-data` volume are never touched, and
+files that exist only on the server are reported rather than deleted.
 
 The API is published on loopback only; a reverse proxy is expected to
 terminate TLS in front of it.
