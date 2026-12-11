@@ -26,18 +26,40 @@ jobs:
       - name: Pull the sandbox image
         run: docker pull "$(python3 -c 'from arena.sandbox import DEFAULT_IMAGE; print(DEFAULT_IMAGE)')"
 
+      - name: Read the rating snapshot
+        id: ratings
+        # The roster comes from the server's data branch; the API call below is
+        # only the fallback, because a CDN in front of the league used to answer
+        # it with 403 and take the whole tournament down with it.
+        run: |
+          set -euo pipefail
+          if git fetch --no-tags --depth=1 origin data 2>/dev/null \
+             && git show FETCH_HEAD:ratings.json > /tmp/ratings.json 2>/dev/null; then
+            echo "path=/tmp/ratings.json" >> "$GITHUB_OUTPUT"
+            echo "rating snapshot: $(wc -c < /tmp/ratings.json) bytes"
+          else
+            echo "no rating snapshot on the data branch; the roster will ask the API"
+          fi
+
       - name: Play the playoff
         env:
+          RATINGS_FILE: ${{ steps.ratings.outputs.path }}
           ARENA_ENDPOINT: ${{ vars.ARENA_ENDPOINT }}
         run: |
-          if [ -z "${ARENA_ENDPOINT}" ]; then
-            echo "ARENA_ENDPOINT repository variable is not set" >&2
+          set -euo pipefail
+          if [ -z "${RATINGS_FILE:-}" ] && [ -z "${ARENA_ENDPOINT}" ]; then
+            echo "neither a rating snapshot nor ARENA_ENDPOINT is available" >&2
             exit 1
+          fi
+          sourced=()
+          if [ -n "${RATINGS_FILE:-}" ]; then
+            sourced=(--ratings-file "${RATINGS_FILE}")
           fi
           python3 -m arena.league \
             --kind playoff \
             --variant all \
-            --endpoint "${ARENA_ENDPOINT}" \
+            "${sourced[@]}" \
+            --endpoint "${ARENA_ENDPOINT:-}" \
             --limit 8 \
             --output result.json
 

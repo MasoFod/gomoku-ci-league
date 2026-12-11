@@ -28,6 +28,7 @@ from server.auth import AuthError, GitHubOIDC, authenticate
 from server.db import DEFAULT_VARIANT, VARIANTS, Database, DuplicateMatch
 from server.dispatcher import Dispatcher
 from server.github import GitHubClient, GitHubError, verify_delivery
+from server.snapshot import SNAPSHOT_BRANCH, publish_safely
 
 REQUIRED_FIELDS = ("match_key", "challenger", "opponent", "status")
 
@@ -188,6 +189,7 @@ def create_app(
     webhook_secret: str | None = None,
     admin_token: str | None = None,
     default_branch: str = "main",
+    snapshot_branch: str = SNAPSHOT_BRANCH,
 ) -> FastAPI:
     database = Database(db_path or os.environ.get("ARENA_DB", "arena.db"))
     dispatcher = Dispatcher(github, database, default_branch) if github else None
@@ -212,7 +214,7 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/results")
-    async def submit(request: Request) -> dict:
+    async def submit(request: Request, background: BackgroundTasks) -> dict:
         body = await read_body_capped(request)
         try:
             scheme = authenticate(dict(request.headers), body, oidc, hmac_secret)
@@ -236,6 +238,15 @@ def create_app(
             summary = database.record(payload)
         except DuplicateMatch as exc:
             raise HTTPException(status_code=409, detail="duplicate match") from exc
+
+        # Only a result that moved a rating changes the table.  Publishing is an
+        # outbound call and a background task on purpose: the workflow reads the
+        # snapshot instead of asking the CDN for /api/rankings, and a snapshot
+        # that cannot be pushed must never fail a result that was already
+        # scored.
+        if summary["scored"] and github is not None:
+            background.add_task(publish_safely, database, github, snapshot_branch)
+
         return {"authenticated_as": scheme, **summary}
 
     @app.get("/api/rankings")
@@ -828,4 +839,5 @@ def build_from_env() -> FastAPI:
         webhook_secret=os.environ.get("ARENA_WEBHOOK_SECRET"),
         admin_token=os.environ.get("ARENA_ADMIN_TOKEN"),
         default_branch=ref,
+        snapshot_branch=os.environ.get("ARENA_SNAPSHOT_BRANCH", SNAPSHOT_BRANCH),
     )

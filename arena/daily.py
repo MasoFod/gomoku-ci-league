@@ -10,8 +10,11 @@ one match per variant.  Each match is scored in its own rating pool.
 
     python -m arena.daily --author alice \
         --challenger-dir /tmp/challenger --changed-files changed.txt \
-        --commit "$GITHUB_SHA" --endpoint https://league.example.com \
+        --commit "$GITHUB_SHA" --ratings-file /tmp/ratings.json \
         --output result.json
+
+``--ratings-file`` is the snapshot the workflow fetched from the server's data
+branch; ``--endpoint`` is the older HTTP fallback and no longer the main source.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from pathlib import Path
 from arena.protocol import INFRA_MESSAGE
 from arena.referee import has_infrastructure_failure, play_series, summarise
 from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox
+from arena.snapshot import ratings as snapshot_ratings, read as read_snapshot
 from arena.validate import entry_path, entry_variants, validate
 from arena.variants import DEFAULT_VARIANT, VARIANTS, Variant
 
@@ -95,6 +99,29 @@ def fetch_ratings(
         if isinstance(login, str) and isinstance(rating, (int, float)):
             ratings[login.lower()] = float(rating)
     return ratings
+
+
+def load_ratings(
+    ratings_file: Path | None, endpoint: str, variant: Variant
+) -> dict[str, float]:
+    """The Elo table for the draw: the published snapshot first, the API second.
+
+    The snapshot is a file the workflow fetched from the server's data branch, so
+    nothing in front of the league can refuse it.  The HTTP call stays only as a
+    fallback for a checkout that has no snapshot yet: it is the call that used to
+    come back 403 whenever a CDN stopped liking GitHub's runners.
+    """
+    if ratings_file is not None:
+        try:
+            return snapshot_ratings(read_snapshot(ratings_file), variant.key)
+        except (OSError, ValueError) as exc:
+            print(
+                f"could not read the rating snapshot {ratings_file}: {exc}",
+                file=sys.stderr,
+            )
+    if endpoint:
+        return fetch_ratings(endpoint, variant)
+    return {}
 
 
 def pick_opponent(
@@ -257,8 +284,8 @@ def play_variant(
     """Play one variant of this pull request and return its match payload."""
     warnings = list(inherited_warnings)
     roster = load_roster(args.root, variant)
-    ratings = fetch_ratings(args.endpoint, variant) if args.endpoint else {}
-    if args.endpoint and not ratings:
+    ratings = load_ratings(args.ratings_file, args.endpoint, variant)
+    if not ratings and (args.ratings_file or args.endpoint):
         warnings.append(
             "no ratings were available, so the opponent was drawn uniformly "
             "from the roster instead of across the rating table"
@@ -340,9 +367,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-sha", default="", help="base commit SHA")
     parser.add_argument("--pr-number", type=int, default=0, help="pull request number")
     parser.add_argument(
+        "--ratings-file",
+        type=Path,
+        default=None,
+        help="rating snapshot published by the league server (preferred source)",
+    )
+    parser.add_argument(
         "--endpoint",
         default="",
-        help="league server base URL; supplies the ratings the draw samples across",
+        help="league server base URL; fallback for the ratings the draw samples across",
     )
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--output", type=Path, default=Path("result.json"))

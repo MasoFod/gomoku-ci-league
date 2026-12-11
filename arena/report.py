@@ -30,6 +30,12 @@ from pathlib import Path
 DEFAULT_AUDIENCE = "gomoku-league"
 TIMEOUT_S = 20
 
+# The endpoint answers 401 when it refuses a caller; a 403 therefore comes from
+# something in front of it -- a bot rule, a rate limit, a restarting proxy -- and
+# is worth another attempt.  Status 0 stands for "could not connect at all".
+RETRY_STATUS = frozenset({0, 403, 408, 429, 500, 502, 503, 504})
+RETRY_DELAYS_S = (2.0, 5.0, 10.0)
+
 
 def fetch_oidc_token(audience: str) -> str | None:
     """Mint a GitHub OIDC token, or return None when not running in Actions."""
@@ -53,6 +59,12 @@ def sign(key: str, body: bytes, timestamp: str) -> str:
 
 def build_headers(body: bytes, oidc_token: str | None, hmac_key: str | None) -> dict:
     headers = {"Content-Type": "application/json", "User-Agent": "gomoku-arena"}
+    # Not authentication: it only tells the edge (a Cloudflare rule) that this
+    # is the league's own CI, so its bot and rate rules can be skipped for this
+    # one path.  The endpoint still requires OIDC or HMAC on top of it.
+    ci_token = os.environ.get("ARENA_CI_TOKEN")
+    if ci_token:
+        headers["X-Arena-CI"] = ci_token
     if oidc_token:
         headers["Authorization"] = f"Bearer {oidc_token}"
     if hmac_key:
@@ -62,13 +74,38 @@ def build_headers(body: bytes, oidc_token: str | None, hmac_key: str | None) -> 
     return headers
 
 
-def post(endpoint: str, body: bytes, headers: dict) -> tuple[int, str]:
+def post_once(endpoint: str, body: bytes, headers: dict) -> tuple[int, str]:
     request = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
             return response.status, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace")
+    except urllib.error.URLError as exc:
+        # Unreachable is exactly as retryable as a 502 from a cold proxy.
+        return 0, str(exc.reason)
+
+
+def post(
+    endpoint: str, body: bytes, headers: dict, delays: tuple[float, ...] = RETRY_DELAYS_S
+) -> tuple[int, str]:
+    """POST one payload, retrying what an edge or a restart can cause.
+
+    The headers are built once by the caller, so every attempt carries the same
+    body and the same signature: the HMAC timestamp only has to stay inside the
+    server's 300-second window, which the delays above leave plenty of room for.
+    """
+    status, text = post_once(endpoint, body, headers)
+    for attempt, delay in enumerate(delays, start=1):
+        if status not in RETRY_STATUS:
+            return status, text
+        print(
+            f"attempt {attempt}: {status or 'unreachable'}; retrying in {delay:.0f}s",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+        status, text = post_once(endpoint, body, headers)
+    return status, text
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -109,6 +146,9 @@ def main(argv: list[str] | None = None) -> int:
         status, text = post(args.endpoint, body, build_headers(body, oidc_token, hmac_key))
         if status == 409:
             print(f"{key}: already recorded (idempotent)")
+        elif status == 0:
+            failures += 1
+            print(f"{key}: could not reach the server: {text[:300]}")
         elif status >= 400:
             failures += 1
             print(f"{key}: server responded {status}: {text[:300]}")

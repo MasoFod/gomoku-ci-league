@@ -8,8 +8,12 @@ services:
       ARENA_REPOSITORY: ${ARENA_REPOSITORY:-}
       ARENA_REPO_REF: ${ARENA_REPO_REF:-main}
       ARENA_WORKFLOW_FILE: ${ARENA_WORKFLOW_FILE:-arena.yml}
-      # Fine-grained PAT with actions:write and pull_requests:read.
+      # Fine-grained PAT with actions:write, pull_requests:read and the
+      # contents:write the rating snapshot needs.
       ARENA_GITHUB_TOKEN: ${ARENA_GITHUB_TOKEN:-}
+      # Branch the rating table is pushed to.  The match workflow reads the
+      # snapshot from there instead of calling /api/rankings through the CDN.
+      ARENA_SNAPSHOT_BRANCH: ${ARENA_SNAPSHOT_BRANCH:-data}
       # Signs GitHub pull_request deliveries; also the token for /api/dispatch.
       ARENA_WEBHOOK_SECRET: ${ARENA_WEBHOOK_SECRET:-}
       ARENA_ADMIN_TOKEN: ${ARENA_ADMIN_TOKEN:-}
@@ -36,6 +40,27 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    restart: unless-stopped
+
+  # Optional ingress.  The tunnel dials *out* to Cloudflare, so nothing has to
+  # listen on the host and no inbound port needs to be open: the origin IP never
+  # appears in DNS, in a certificate, or in a connection from a runner.  Start it
+  # with `docker compose --profile tunnel up -d`; leave the profile off when a
+  # `cloudflared` already runs on the host (a second connector on the same tunnel
+  # buys nothing) or when a local reverse proxy terminates TLS instead.  Either
+  # way the API itself is only published on loopback.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run
+    environment:
+      # Zero Trust -> Networks -> Tunnels -> the tunnel's token.  Kept in the
+      # environment rather than in the command line so it stays out of
+      # `docker inspect` / `ps`.
+      TUNNEL_TOKEN: ${ARENA_TUNNEL_TOKEN:-}
+    depends_on:
+      api:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

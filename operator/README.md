@@ -18,15 +18,36 @@ server/db.py          SQLite schema, queries, daily quotas
 server/dispatcher.py  webhook -> workflow_dispatch policy
 server/github.py      GitHub API client, webhook signature check
 server/elo.py         rating arithmetic
+server/snapshot.py    rating table published to the data branch
 tests/                unit tests (no network, no Docker)
 ```
+
+## Rating snapshot
+
+The workflows do not read ratings from this API.  After every scored result the
+service pushes `ratings.json` to the `data` branch (an outbound call, catalogued
+by `server/snapshot.py`), and `arena.snapshot` in the public tree reads it from
+the checkout.  The branch is rewritten as a single orphan commit each time, so
+it never grows a history.
+
+Why: `GET /api/rankings` from a runner arrives through whatever proxy sits in
+front of the league and was answered with 403 often enough that the opponent
+draw silently degraded.  `data` never appears in a pull request, and the API
+endpoint stays as the fallback for a checkout that has no snapshot yet.
 
 ## Running it
 
 ```bash
 cp .env.example .env        # fill in the repository, token and secrets
 docker compose up --build   # API on http://127.0.0.1:8000
+docker compose --profile tunnel up -d   # same, plus a Cloudflare Tunnel
 ```
+
+The `tunnel` profile puts Cloudflare in front of the API without opening a port:
+the tunnel dials out, so the origin IP never reaches DNS or a certificate.  With
+that profile the loopback publish is only for local debugging; without it, a
+reverse proxy on the host terminates TLS and has to be restricted to
+Cloudflare's ranges instead.
 
 Without Docker:
 
@@ -53,6 +74,11 @@ python3 -m unittest discover -s tests
 | Result reporting | `Authorization: Bearer <GitHub OIDC token>`, or HMAC signature |
 | GitHub webhook | `X-Hub-Signature-256: sha256=<hex>` |
 | Admin endpoints | `X-Arena-Admin: <ARENA_ADMIN_TOKEN>` |
+
+`X-Arena-CI` is not part of authentication.  `arena.report` sends it so a WAF
+rule in front of the service can skip its own bot and rate rules for
+`/api/results`; the bearer/HMAC checks below still decide whether a result is
+accepted.
 
 OIDC tokens are verified against GitHub's JWKS; `aud` must equal
 `ARENA_OIDC_AUDIENCE`, `repository` must equal `ARENA_REPOSITORY`, and
@@ -93,7 +119,8 @@ the OpenAPI document served at `/api/docs`.
 | `ARENA_REPO_REF` | `main` | ref passed to `workflow_dispatch` |
 | `ARENA_WORKFLOW_FILE` | `arena.yml` | match workflow |
 | `ARENA_WORKFLOW_PREFIX` | `<repo>/.github/workflows/` | OIDC `workflow_ref` prefix |
-| `ARENA_GITHUB_TOKEN` | empty | fine-grained PAT, actions:write + pull_requests:read |
+| `ARENA_GITHUB_TOKEN` | empty | fine-grained PAT: actions:write, pull_requests:read, contents:write |
+| `ARENA_SNAPSHOT_BRANCH` | `data` | branch the rating snapshot is published to |
 | `ARENA_WEBHOOK_SECRET` | empty | webhook signature key |
 | `ARENA_ADMIN_TOKEN` | empty | admin endpoint token |
 | `ARENA_OIDC_AUDIENCE` | `gomoku-league` | OIDC audience |

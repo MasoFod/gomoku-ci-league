@@ -1,10 +1,11 @@
 """Scheduled tournaments: the playoff and the masters round robin.
 
-Both read their roster from the league server (the server holds the ratings, the
-workflow holds no credentials) and emit one JSON array of match results, which
-the publish workflow forwards.  Every pair plays two games so colours alternate;
-both games of the pair share one opening, so the position is faced from each
-side and only skill moves the result.
+Both read their roster from a snapshot the league server publishes to the data
+branch (the API is only a fallback, because a CDN in front of the league used to
+answer it with 403) and emit one JSON array of match results, which the publish
+workflow forwards.  Every pair plays two games so colours alternate; both games
+of the pair share one opening, so the position is faced from each side and only
+skill moves the result.
 
 A tournament runs on one variant at a time: the roster, the entry files and the
 rating pool are all that variant's, so a 20x20 round robin never mixes in a
@@ -24,6 +25,7 @@ from pathlib import Path
 from arena.protocol import INFRA_MESSAGE
 from arena.referee import has_infrastructure_failure, play_series, summarise
 from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox
+from arena.snapshot import read as read_snapshot, thinnest, top_rated
 from arena.variants import VARIANTS, Variant
 
 TIMEOUT_S = 20
@@ -43,6 +45,17 @@ def fetch_roster(endpoint: str, kind: str, limit: int, variant: Variant) -> list
     for entry in entries:
         names.append(entry["login"] if isinstance(entry, dict) else str(entry))
     return names
+
+
+def roster_from(payload: dict, kind: str, limit: int, variant_key: str) -> list[str]:
+    """Roster for one ladder, read from a published snapshot.
+
+    Same two selections the server makes: the playoff fills in the players with
+    the thinnest record, the masters takes the top of the ladder.
+    """
+    if kind == "playoff":
+        return thinnest(payload, variant_key, limit)
+    return top_rated(payload, variant_key, limit)
 
 
 def load_player(root: Path, login: str, variant: Variant) -> PlayerSource:
@@ -121,7 +134,15 @@ def run_tournament(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="arena.league", description=__doc__)
     parser.add_argument("--kind", choices=("playoff", "masters"), required=True)
-    parser.add_argument("--endpoint", required=True, help="league server base URL")
+    parser.add_argument(
+        "--ratings-file",
+        type=Path,
+        default=None,
+        help="rating snapshot published by the league server (preferred source)",
+    )
+    parser.add_argument(
+        "--endpoint", default="", help="league server base URL; fallback for the roster"
+    )
     parser.add_argument(
         "--variant",
         choices=tuple(VARIANTS) + ("all",),
@@ -140,10 +161,28 @@ def main(argv: list[str] | None = None) -> int:
     keys = tuple(VARIANTS) if args.variant == "all" else (args.variant,)
     results: list[dict] = []
 
+    # Read once: a tournament plays for up to two hours, and a snapshot that
+    # moves underneath it would change the roster halfway through the round
+    # robin.  A broken file falls through to the API instead of aborting.
+    snapshot = None
+    if args.ratings_file is not None:
+        try:
+            snapshot = read_snapshot(args.ratings_file)
+        except (OSError, ValueError) as exc:
+            print(
+                f"could not read the rating snapshot {args.ratings_file}: {exc}",
+                file=sys.stderr,
+            )
+    if snapshot is None and not args.endpoint:
+        raise SystemExit("no roster source: pass --ratings-file or --endpoint")
+
     with Sandbox(mode=args.sandbox, image=args.image) as sandbox:
         for key in keys:
             variant = VARIANTS[key]
-            roster = fetch_roster(args.endpoint, args.kind, args.limit, variant)
+            if snapshot is not None:
+                roster = roster_from(snapshot, args.kind, args.limit, variant.key)
+            else:
+                roster = fetch_roster(args.endpoint, args.kind, args.limit, variant)
             if len(roster) < 2:
                 print(
                     f"not enough registered players for {variant.key}, skipping",

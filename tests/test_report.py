@@ -75,5 +75,62 @@ class ReportTests(unittest.TestCase):
         self.assertIn("rejected-key: no opponent, not sent", output.getvalue())
 
 
+class RetryTests(unittest.TestCase):
+    """A 403 here comes from the edge, not from the league, so it is retried."""
+
+    def serve(self, statuses):
+        seen = []
+        queue = list(statuses)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - stdlib callback name
+                self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append(self.path)
+                status = queue.pop(0) if queue else 500
+                body = json.dumps({"status": status}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, seen
+
+    def test_a_forbidden_response_is_retried(self):
+        server, seen = self.serve([403, 200])
+        status, _ = report.post(
+            f"http://127.0.0.1:{server.server_port}/api/results", b"{}", {}, delays=(0,)
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(seen), 2)
+
+    def test_an_unauthorised_response_is_final(self):
+        # 401 is the league refusing the caller; repeating it cannot help.
+        server, seen = self.serve([401])
+        status, _ = report.post(
+            f"http://127.0.0.1:{server.server_port}/api/results", b"{}", {}, delays=(0,)
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(len(seen), 1)
+
+    def test_the_edge_token_rides_along_when_configured(self):
+        with mock.patch.dict(os.environ, {"ARENA_CI_TOKEN": "ci-secret"}, clear=True):
+            headers = report.build_headers(b"{}", None, "hmac-key")
+        self.assertEqual(headers["X-Arena-CI"], "ci-secret")
+        self.assertEqual(headers["User-Agent"], "gomoku-arena")
+
+    def test_no_edge_token_header_without_the_secret(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            headers = report.build_headers(b"{}", None, None)
+        self.assertNotIn("X-Arena-CI", headers)
+
+
 if __name__ == "__main__":
     unittest.main()

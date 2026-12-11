@@ -41,6 +41,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Read the rating snapshot
+        id: ratings
+        # The server publishes the Elo table to the data branch after every
+        # scored match, and the draw reads it from there.  This used to be an
+        # HTTP call from the runner to the public API, which the CDN in front of
+        # the league answered with 403 often enough to matter.  A missing
+        # snapshot is not fatal: arena.daily falls back to the API.
+        run: |
+          set -euo pipefail
+          if git fetch --no-tags --depth=1 origin data 2>/dev/null \
+             && git show FETCH_HEAD:ratings.json > /tmp/ratings.json 2>/dev/null; then
+            echo "path=/tmp/ratings.json" >> "$GITHUB_OUTPUT"
+            echo "rating snapshot: $(wc -c < /tmp/ratings.json) bytes"
+          else
+            echo "no rating snapshot on the data branch; the draw will ask the API"
+          fi
+
       - name: Resolve the pull request through the API
         id: pr
         env:
@@ -123,12 +140,17 @@ jobs:
         # The series length lives in arena.daily (DEFAULT_GAMES): ten games.
         env:
           PR_AUTHOR: ${{ steps.pr.outputs.author }}
-          # Public read-only URL: the draw samples the opponent uniformly across
-          # the rating table.  No credentials are involved, and an unreachable
-          # server only makes the draw fall back to the roster.
+          # The snapshot is the source of the rating table the draw samples
+          # across; ARENA_ENDPOINT is only the fallback for a run that has no
+          # snapshot yet.  Neither carries a credential.
+          RATINGS_FILE: ${{ steps.ratings.outputs.path }}
           ARENA_ENDPOINT: ${{ vars.ARENA_ENDPOINT }}
         run: |
           set -euo pipefail
+          ratings=()
+          if [ -n "${RATINGS_FILE:-}" ]; then
+            ratings=(--ratings-file "${RATINGS_FILE}")
+          fi
           python3 -m arena.daily \
             --author "${PR_AUTHOR}" \
             --challenger-dir /tmp/challenger \
@@ -136,6 +158,7 @@ jobs:
             --commit "$(cat head.sha)" \
             --base-sha "$(cat base.sha)" \
             --pr-number "${{ inputs.pr_number }}" \
+            "${ratings[@]}" \
             --endpoint "${ARENA_ENDPOINT:-}" \
             --sandbox docker \
             --output result.json
@@ -192,8 +215,12 @@ jobs:
         id: report
         if: steps.found.outputs.ok == 'true'
         env:
+          # The write path still crosses the edge, so it carries the header the
+          # Cloudflare rule looks for instead of trying to beat a bot rule with
+          # a user agent.  It is not authentication: OIDC/HMAC still apply.
           ARENA_ENDPOINT: ${{ vars.ARENA_ENDPOINT }}
           ARENA_HMAC_KEY: ${{ secrets.ARENA_HMAC_KEY }}
+          ARENA_CI_TOKEN: ${{ secrets.ARENA_CI_TOKEN }}
         run: |
           if [ -z "${ARENA_ENDPOINT}" ]; then
             echo "ARENA_ENDPOINT repository variable is not set" >&2
