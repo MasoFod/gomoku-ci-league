@@ -3,7 +3,8 @@
 The server writes ``ratings.json`` to a ``data`` branch after every scored
 match; the workflows fetch that branch and hand the file here.  Reading a local
 file removes the only reason the runner ever had to call the public API, where a
-CDN answered 403 often enough that the opponent draw quietly degraded.
+CDN answered the default urllib signature with 403, which quietly degraded
+the opponent draw.
 
 The file looks like this::
 

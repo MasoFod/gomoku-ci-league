@@ -1,11 +1,11 @@
 """Scheduled tournaments: the playoff and the masters round robin.
 
 Both read their roster from a snapshot the league server publishes to the data
-branch (the API is only a fallback, because a CDN in front of the league used to
-answer it with 403) and emit one JSON array of match results, which the publish
-workflow forwards.  Every pair plays two games so colours alternate; both games
-of the pair share one opening, so the position is faced from each side and only
-skill moves the result.
+branch -- the API stays as a fallback, and arena.http sends a user agent the edge
+accepts, which the default urllib signature is not -- and emit one JSON array of
+match results, which the publish workflow forwards.  Every pair plays two games
+so colours alternate; both games of the pair share one opening, so the position
+is faced from each side and only skill moves the result.
 
 A tournament runs on one variant at a time: the roster, the entry files and the
 rating pool are all that variant's, so a 20x20 round robin never mixes in a
@@ -18,10 +18,10 @@ import argparse
 import itertools
 import json
 import sys
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from arena.http import get_json
 from arena.protocol import INFRA_MESSAGE
 from arena.referee import has_infrastructure_failure, play_series, summarise
 from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox
@@ -35,8 +35,7 @@ SCHEMA_VERSION = 1
 def fetch_roster(endpoint: str, kind: str, limit: int, variant: Variant) -> list[str]:
     path = "playoff" if kind == "playoff" else "rankings"
     url = f"{endpoint.rstrip('/')}/api/{path}?limit={limit}&variant={variant.key}"
-    with urllib.request.urlopen(url, timeout=TIMEOUT_S) as response:
-        data = json.load(response)
+    data = get_json(url, TIMEOUT_S)
     if "players" in data and isinstance(data["players"], list):
         entries = data["players"]
     else:

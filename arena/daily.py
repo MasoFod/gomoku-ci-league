@@ -23,10 +23,10 @@ import argparse
 import json
 import random
 import sys
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from arena.http import get_json
 from arena.protocol import INFRA_MESSAGE
 from arena.referee import has_infrastructure_failure, play_series, summarise
 from arena.sandbox import DEFAULT_IMAGE, PlayerSource, Sandbox
@@ -79,8 +79,7 @@ def fetch_ratings(
     """
     url = f"{endpoint.rstrip('/')}/api/rankings?limit=500&variant={variant.key}"
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as response:
-            data = json.load(response)
+        data = get_json(url, timeout_s)
     except (OSError, ValueError) as exc:
         print(f"could not read ratings from {url}: {exc}", file=sys.stderr)
         return {}
@@ -109,7 +108,7 @@ def load_ratings(
     The snapshot is a file the workflow fetched from the server's data branch, so
     nothing in front of the league can refuse it.  The HTTP call stays only as a
     fallback for a checkout that has no snapshot yet: it is the call that used to
-    come back 403 whenever a CDN stopped liking GitHub's runners.
+    come back 403 while the edge blocked the default urllib user agent.
     """
     if ratings_file is not None:
         try:
