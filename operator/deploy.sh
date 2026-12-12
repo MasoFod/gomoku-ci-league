@@ -160,7 +160,7 @@ if [ -z "$volume" ] || [ -z "$image" ]; then
 fi
 docker run --rm -u 0 -e BACKUP="$2" \
   -v "$volume:/data" -v "$(dirname "$2"):/backup" \
-  "$image" python -c "import os,sqlite3; t='/backup/'+os.path.basename(os.environ['BACKUP']); s=sqlite3.connect('/data/arena.db'); s.execute('VACUUM INTO '+repr(t)); s.close()" \
+  "$image" python -c "import os,sqlite3; t='/backup/'+os.path.basename(os.environ['BACKUP']); s=sqlite3.connect('/data/arena.db'); s.execute('VACUUM INTO '+repr(t)); s.close(); st=os.stat('/backup'); os.chown(t, st.st_uid, st.st_gid)" \
   </dev/null
 ls -lh "$2" | awk '{print "  " $5, $9}'
 REMOTE
