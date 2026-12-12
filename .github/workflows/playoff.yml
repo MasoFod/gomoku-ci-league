@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# Shares the tournament lock with the masters round robin: both play the same
+# pairings, so overlapping runs would waste CI and then be deduplicated away.
+concurrency:
+  group: tournament
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest

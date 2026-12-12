@@ -15,11 +15,9 @@ on:
         required: true
         type: string
 
-# Upper bound for the whole workflow; the match job narrows it per job below.
-permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
+# Deny by default and let each job ask for what it needs.  A job added later
+# then cannot inherit write access by accident.
+permissions: {}
 
 concurrency:
   group: arena-${{ inputs.pr_number }}
@@ -33,6 +31,11 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+    # The commit this run actually validated and played.  The report job pins
+    # the merge to it, so a push that lands while the games are running cannot
+    # slip unplayed code into the default branch.
+    outputs:
+      head: ${{ steps.pr.outputs.head }}
     steps:
       - name: Check out the trusted default branch
         uses: actions/checkout@v4
@@ -233,6 +236,11 @@ jobs:
       - name: Comment on the pull request
         if: always() && steps.found.outputs.ok == 'true'
         uses: actions/github-script@v7
+        env:
+          # Taken from the dispatch input, not from the artifact: the result file
+          # comes from the job that ran untrusted code, and it must not decide
+          # which pull request is commented on or merged.
+          PR_NUMBER: ${{ inputs.pr_number }}
         with:
           # Same transient 5xx handling as the merge below.
           retries: 3
@@ -242,8 +250,8 @@ jobs:
             // One pull request may touch several entry files and so produce one
             // match per board.
             const results = Array.isArray(data) ? data : [data];
-            const prNumber = (results.find(r => r.pr_number) || {}).pr_number;
-            if (!prNumber) {
+            const prNumber = Number(process.env.PR_NUMBER);
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
               core.info('not a pull-request match, nothing to comment on');
               return;
             }
@@ -253,35 +261,61 @@ jobs:
               renju: '15x15 renju',
               big_renju: '20x20 renju',
             };
+            // Every field is optional as far as this job is concerned: the file
+            // is produced by the unprivileged job, and a missing key used to
+            // throw before the comment was posted.
+            const list = value => (Array.isArray(value) ? value : []);
             const lines = [];
             for (const result of results) {
+              const games = list(result.games);
+              const errors = list(result.errors);
+              const warnings = list(result.warnings);
               lines.push(`### ${boards[result.variant] ?? result.variant}`, '');
               // "infra" means nothing was scored because the sandbox itself
               // failed; that is not the author's fault and must not read like a
               // rejection.
-              if (result.status === 'ok' && result.games.length) {
+              if (result.status === 'ok' && games.length) {
                 lines.push(
                   `**${result.challenger}** vs **${result.opponent}**`,
                   ``,
-                  `Score: \`${result.score}\` over ${result.games.length} game(s)`,
+                  `Score: \`${result.score}\` over ${games.length} game(s)`,
                   ``,
                   '| # | Black | White | Winner | Reason | Stones |',
                   '|---|-------|-------|--------|--------|--------|',
                   // A game is its opening plus the moves the players chose; the
                   // column counts both so a board is never reported short.
-                  ...result.games.map((g, i) =>
-                    `| ${i + 1} | ${g.black} | ${g.white} | ${g.winner ?? 'draw'} | ${g.reason} | ${(g.opening?.length ?? 0) + g.moves.length} |`
+                  ...games.map((g, i) =>
+                    `| ${i + 1} | ${g.black} | ${g.white} | ${g.winner ?? 'draw'} | ${g.reason} | ${list(g.opening).length + list(g.moves).length} |`
                   ),
                 );
               } else if (result.status === 'ok') {
                 lines.push('No result was scored yet:', '');
-                lines.push(...result.warnings.map(w => `- ${w}`));
+                lines.push(...warnings.map(w => `- ${w}`));
               } else if (result.status === 'infra') {
                 lines.push('This match was not scored:', '');
-                lines.push(...result.errors.map(e => `- ${e}`));
+                lines.push(...errors.map(e => `- ${e}`));
               } else {
                 lines.push('This entry cannot be accepted:', '');
-                lines.push(...result.errors.map(e => `- ${e}`));
+                lines.push(...errors.map(e => `- ${e}`));
+              }
+              // A player's own traceback, when it wrote one.  Collapsed so the
+              // score table stays readable; bounded by the referee.
+              const notes = games
+                .map((g, i) => {
+                  const text = Object.entries(g.stderr ?? {})
+                    .map(([side, out]) => `**${side}**\n\`\`\`\n${out}\n\`\`\``)
+                    .join('\n');
+                  return text ? `Game ${i + 1} stderr:\n\n${text}` : '';
+                })
+                .filter(Boolean);
+              if (notes.length) {
+                lines.push(
+                  '<details><summary>stderr from your program</summary>',
+                  '',
+                  ...notes,
+                  '',
+                  '</details>',
+                );
               }
               lines.push('');
             }
@@ -295,6 +329,10 @@ jobs:
       - name: Merge the pull request
         if: steps.report.outcome == 'success'
         uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          # The exact commit the match job fetched and played.
+          PLAYED_HEAD: ${{ needs.match.outputs.head }}
         with:
           # GitHub occasionally answers PUT /merge with a 500 and an empty body,
           # which octokit reports as "Unexpected end of JSON input".  Those
@@ -304,8 +342,8 @@ jobs:
             const fs = require('fs');
             const data = JSON.parse(fs.readFileSync('artifact/result.json', 'utf8'));
             const results = Array.isArray(data) ? data : [data];
-            const prNumber = (results.find(r => r.pr_number) || {}).pr_number;
-            if (!prNumber) {
+            const prNumber = Number(process.env.PR_NUMBER);
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
               core.info('not a pull-request match');
               return;
             }
@@ -318,14 +356,23 @@ jobs:
               );
               return;
             }
+            const head = process.env.PLAYED_HEAD;
+            if (!head) {
+              core.warning('the played commit is unknown; leaving the pull request open');
+              return;
+            }
             try {
+              // ``sha`` is what makes this safe: GitHub refuses the merge if the
+              // pull request head moved after the match job checked it out, so
+              // the squash cannot contain code that was never played.
               await github.rest.pulls.merge({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 pull_number: prNumber,
                 merge_method: 'squash',
+                sha: head,
               });
-              core.info(`merged #${prNumber}`);
+              core.info(`merged #${prNumber} at ${head}`);
             } catch (err) {
               // The response can be lost even after the merge was applied, so
               // ask GitHub what the pull request looks like before deciding.
@@ -336,6 +383,14 @@ jobs:
               });
               if (pr.merged) {
                 core.info(`#${prNumber} is merged despite the error: ${err.message}`);
+                return;
+              }
+              // 409 is "the head moved": the author pushed while the games were
+              // running.  Refusing was the point of pinning ``sha``, and the
+              // server dispatches the new commit on its own, so this is a note
+              // rather than a failure.
+              if (err.status === 409) {
+                core.warning(`#${prNumber} moved during the match; the new head will be played`);
                 return;
               }
               // A 5xx/429/network blip is not the submission's fault and must

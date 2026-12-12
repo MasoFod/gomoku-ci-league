@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# One tournament at a time.  Two round robins running together would play the
+# same pairings, and the second one's results would be dropped as duplicates
+# after it had already spent two hours of CI.
+concurrency:
+  group: tournament
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest

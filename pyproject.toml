@@ -1,0 +1,11 @@
+# Lint configuration for both trees.  The rule set is deliberately narrow:
+# pyflakes and the syntax-error checks catch real bugs (unused imports, undefined
+# names, shadowed builtins) without demanding a house style that the existing
+# code does not follow.  Formatting is left alone.
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

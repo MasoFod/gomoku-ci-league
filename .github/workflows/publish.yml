@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# A completed run can be re-requested; the server would answer 409 to the second
+# copy, but only after paying for the upload and the calls.
+concurrency:
+  group: publish-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     # A round robin that hit its timeout still produced usable pairings, because

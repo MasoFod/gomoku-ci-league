@@ -1,0 +1,26 @@
+version: 2
+
+# The workflows in this repository run untrusted code in one job and hold the
+# league's secrets in another, so a stale action is a real risk rather than a
+# housekeeping detail.  Dependabot keeps the tags moving; pinning every action to
+# a commit SHA is the next step and needs the SHAs to come from a trusted source
+# rather than from a guess.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: pip
+    directory: /operator
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+    # The league server talks to a SQLite file and a handful of endpoints; a
+    # major bump is a decision, not a chore.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

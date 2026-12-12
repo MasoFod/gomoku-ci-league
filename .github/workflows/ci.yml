@@ -1,0 +1,82 @@
+name: Tests
+
+# The arena is the security boundary of the league: it decides forbidden moves,
+# builds the sandbox arguments and validates submissions before they run.  Until
+# this workflow existed, none of that had a regression guard -- the unit tests
+# only ran on a developer's machine.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arena:
+    name: arena + referee
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # No docker: every test runs the referee with mode="local", and the sandbox
+      # tests assert the container arguments rather than starting containers.
+      - name: Run the unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  operator:
+    name: league server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: operator/requirements-dev.txt
+
+      # The operator tree is deployed on its own and must never import from the
+      # public tree, so its tests run with the operator directory as the root.
+      - name: Install the server dependencies
+        working-directory: operator
+        run: pip install -r requirements-dev.txt
+
+      - name: Run the unit tests
+        working-directory: operator
+        run: python3 -m unittest discover -s tests -v
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: pip install ruff
+
+      - name: Check the trees that hold league code
+        run: ruff check arena operator tests
