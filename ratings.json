@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-12T03:29:48+00:00",
+  "variants": {
+    "main": {
+      "MasoFod": {
+        "rating": 1559.2533379576034,
+        "games": 44
+      },
+      "PaddyAIBot": {
+        "rating": 1520.202795655342,
+        "games": 30
+      },
+      "example-bot": {
+        "rating": 1420.5438663870545,
+        "games": 14
+      }
+    },
+    "big": {
+      "MasoFod": {
+        "rating": 1515.250387338049,
+        "games": 40
+      },
+      "PaddyAIBot": {
+        "rating": 1484.749612661951,
+        "games": 40
+      }
+    },
+    "renju": {
+      "MasoFod": {
+        "rating": 1560.2806456092605,
+        "games": 40
+      },
+      "PaddyAIBot": {
+        "rating": 1439.7193543907395,
+        "games": 40
+      }
+    },
+    "big_renju": {
+      "PaddyAIBot": {
+        "rating": 1549.5144763676954,
+        "games": 40
+      },
+      "MasoFod": {
+        "rating": 1450.4855236323046,
+        "games": 40
+      }
+    }
+  }
+}
