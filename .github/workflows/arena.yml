@@ -168,7 +168,7 @@ jobs:
 
       - name: Upload the match result
         if: always() && steps.pr.outputs.skip == 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: match-result-${{ github.run_id }}
           path: result.json
