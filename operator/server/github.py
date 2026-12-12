@@ -161,8 +161,14 @@ class GitHubClient:
                 {"sha": commit["sha"], "force": True},
             )
 
-    def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
-        """One API call; ``path`` is absolute under :data:`API_ROOT`."""
+    def _request(self, method: str, path: str, payload: dict | None = None) -> dict | list:
+        """One API call; ``path`` is absolute under :data:`API_ROOT`.
+
+        The body is returned as parsed, which is a dict for a single resource and
+        a list for a collection.  Flattening a list to ``{}`` used to make the
+        pull request file listing read as "no files", which silently turned every
+        submission into "does not touch players/<author>/".
+        """
         request = urllib.request.Request(
             f"{API_ROOT}{path}",
             data=None if payload is None else json.dumps(payload).encode("utf-8"),
@@ -196,4 +202,4 @@ class GitHubClient:
             raise GitHubError(
                 f"{method} {path} returned a body that is not JSON"
             ) from exc
-        return document if isinstance(document, dict) else {}
+        return document
