@@ -85,6 +85,20 @@ class PlanTests(unittest.TestCase):
     def test_same_seed_replays_the_same_draw(self):
         self.assertEqual(plan(6, 15, random.Random(7)), plan(6, 15, random.Random(7)))
 
+    def test_one_series_uses_distinct_openings(self):
+        # Drawing with replacement put the same position in three pairs of a
+        # ten-game series often enough to defeat the point of drawing at all.
+        for seed in range(20):
+            positions = plan(len(BOOK) * 2, 15, random.Random(seed))
+            pairs = [positions[index] for index in range(0, len(positions), 2)]
+            self.assertEqual(len(set(pairs)), len(pairs), f"seed {seed}")
+
+    def test_a_series_longer_than_the_book_still_fills(self):
+        positions = plan(len(BOOK) * 2 + 4, 15, random.Random(3))
+        self.assertEqual(len(positions), len(BOOK) * 2 + 4)
+        for index in range(0, len(positions) - 1, 2):
+            self.assertEqual(positions[index], positions[index + 1])
+
 
 if __name__ == "__main__":
     unittest.main()

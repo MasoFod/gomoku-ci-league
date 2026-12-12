@@ -12,13 +12,21 @@ wins even when the same stone would be forbidden in another direction — the wi
 is judged first.  White has no restrictions and wins with five or more, an
 overline included.
 
-The forbidden-move test here is a practical one rather than a formal one: fours
-and threes are counted per direction, and a three is a direction in which one
-more black stone would make an open four.  A formal renju referee also resolves
-the case where every continuation of a three runs through a forbidden point of
-its own; that recursion is where a full implementation gets large, and this one
-stops one level short.  The position is still never lost by accident: an illegal
-stone is reported before the board is scored.
+The forbidden-move test is the formal one.
+
+* A **four** is a row of four stones that one more black stone would complete to
+  exactly five.  Fours are counted by their stones, not by their completing
+  points: the two ends of an open four complete the same row and are one four,
+  while ``X_XXX_X`` holds two different rows and is a double four on a single
+  line.  A four never needs to be questioned further, because the stone that
+  completes it makes five, and a five is never forbidden.
+* A **three** is a row that one more black stone would turn into an open four
+  *and that stone is itself legal*.  If every continuation of the three runs
+  through a point that would be forbidden for black, the three is not a three
+  and does not count towards a double three.  Deciding that is recursive — the
+  extension point has its own fours and threes — and it terminates because each
+  level places one more stone.  ``MAX_FORBIDDEN_DEPTH`` is a guard against a
+  pathological position, not a rule.
 """
 
 from __future__ import annotations
@@ -39,6 +47,12 @@ DIRECTIONS = ((1, 0), (0, 1), (1, 1), (1, -1))
 OVERLINE = "overline"
 DOUBLE_FOUR = "double_four"
 DOUBLE_THREE = "double_three"
+
+# Deciding whether a three is real asks whether its extension point is legal, and
+# that question recurses.  Each level places one more stone, so the depth is
+# bounded by the empty cells and a real position never comes close to this; the
+# cap only stops a pathological one from spinning.
+MAX_FORBIDDEN_DEPTH = 16
 
 
 def opponent(color: int) -> int:
@@ -68,19 +82,14 @@ class Board:
         return self.in_bounds(x, y) and self.at(x, y) == EMPTY
 
     def place(self, x: int, y: int, color: int) -> None:
+        if color not in COLOR_NAMES:
+            raise IllegalMove(f"{color!r} is not a stone colour")
         if not self.in_bounds(x, y):
             raise IllegalMove(f"({x}, {y}) is outside the board")
         if self.at(x, y) != EMPTY:
             raise IllegalMove(f"({x}, {y}) is already occupied")
         self.cells[y * self.size + x] = color
         self.played += 1
-
-    def empty_positions(self) -> list[tuple[int, int]]:
-        return [
-            (i % self.size, i // self.size)
-            for i, value in enumerate(self.cells)
-            if value == EMPTY
-        ]
 
     # ------------------------------------------------------------- line scans
 
@@ -97,9 +106,6 @@ class Board:
                 cx += dx * sign
                 cy += dy * sign
         return total
-
-    def longest_run(self, x: int, y: int) -> int:
-        return max(self.run_length(x, y, dx, dy) for dx, dy in DIRECTIONS)
 
     def wins(self, x: int, y: int) -> bool:
         """True when the stone at (x, y) completes a winning run."""
@@ -123,15 +129,39 @@ class Board:
         """
         if not self.renju or self.at(x, y) != BLACK:
             return None
-        for dx, dy in DIRECTIONS:
-            if self.run_length(x, y, dx, dy) > WIN_LEN:
-                return OVERLINE
+        return self._forbidden(x, y, {}, 0)
+
+    def _forbidden(
+        self, x: int, y: int, memo: dict, depth: int
+    ) -> str | None:
+        """``forbidden`` with a memo, so the recursion stays affordable.
+
+        The key is the whole board because a probe places a stone before asking:
+        two questions with the same stones and the same point always have the
+        same answer.
+        """
+        key = (bytes(self.cells), x, y)
+        if key in memo:
+            return memo[key]
+        verdict = self._judge(x, y, memo, depth)
+        memo[key] = verdict
+        return verdict
+
+    def _judge(self, x: int, y: int, memo: dict, depth: int) -> str | None:
+        runs = [self.run_length(x, y, dx, dy) for dx, dy in DIRECTIONS]
+        # A five wins, even when the same stone is forbidden in another
+        # direction, so it is never a forbidden move.
+        if WIN_LEN in runs:
+            return None
+        if max(runs) > WIN_LEN:
+            return OVERLINE
 
         fours = threes = 0
         for dx, dy in DIRECTIONS:
-            if self._five_points(x, y, dx, dy):
-                fours += 1
-            elif self._open_four_points(x, y, dx, dy):
+            rows = self._four_rows(x, y, dx, dy)
+            if rows:
+                fours += len(rows)
+            elif self._open_four_points(x, y, dx, dy, memo, depth):
                 threes += 1
         if fours >= 2:
             return DOUBLE_FOUR
@@ -166,46 +196,71 @@ class Board:
             if self.in_bounds(px, py) and self.at(px, py) == EMPTY:
                 yield step, px, py
 
-    def _five_points(self, x: int, y: int, dx: int, dy: int) -> list[tuple[int, int]]:
-        """Empty points on this line whose black stone would make exactly five."""
-        points = []
-        for step, px, py in self._candidates(x, y, dx, dy):
-            self.cells[py * self.size + px] = BLACK
-            lo, hi = self._span(px, py, dx, dy)
-            self.cells[py * self.size + px] = EMPTY
-            # The stone at (x, y) sits at step -step from the candidate.
-            if hi - lo + 1 == WIN_LEN and lo <= -step <= hi:
-                points.append((px, py))
-        return points
+    def _with_stone(self, x: int, y: int, probe):
+        """Run ``probe`` with a temporary black stone at (x, y), then restore.
 
-    def _open_four_points(self, x: int, y: int, dx: int, dy: int) -> list[tuple[int, int]]:
-        """Empty points whose black stone would make a four open at both ends."""
+        The stone is put back in a ``finally`` so that an exception raised by the
+        probe cannot leave a ghost stone on the board: every later verdict is
+        computed from ``cells`` and would inherit it.
+        """
+        index = y * self.size + x
+        self.cells[index] = BLACK
+        try:
+            return probe()
+        finally:
+            self.cells[index] = EMPTY
+
+    def _four_rows(self, x: int, y: int, dx: int, dy: int) -> list[frozenset]:
+        """The distinct rows of four that one more black stone would complete.
+
+        A row is identified by its four stones, not by its completing point: the
+        two ends of an open four complete the same four stones and are one four,
+        while ``X_XXX_X`` holds two different rows and is a double four even
+        though both sit on one line.
+        """
+        rows: list[frozenset] = []
+        for step, px, py in self._candidates(x, y, dx, dy):
+            lo, hi = self._with_stone(px, py, lambda: self._span(px, py, dx, dy))
+            # The stone at (x, y) sits at -step from the candidate, so a run that
+            # misses it did not create a four through this move.
+            if hi - lo + 1 != WIN_LEN or not (lo <= -step <= hi):
+                continue
+            stones = frozenset(
+                (px + dx * k, py + dy * k) for k in range(lo, hi + 1) if k != 0
+            )
+            if stones not in rows:
+                rows.append(stones)
+        return rows
+
+    def _open_four_points(
+        self, x: int, y: int, dx: int, dy: int, memo: dict, depth: int
+    ) -> list[tuple[int, int]]:
+        """Empty points whose black stone would make a *legal* four open at both ends.
+
+        The legality filter is the whole difference between this and the one-level
+        test it replaces: a point that would itself be a double three, a double
+        four or an overline cannot be the move that turns a three into an open
+        four, so the three is not a three.  Asking ``_forbidden`` about that point
+        is what recurses, and the memo keeps the repeated questions cheap.
+        """
         points = []
         for step, px, py in self._candidates(x, y, dx, dy):
-            self.cells[py * self.size + px] = BLACK
-            lo, hi = self._span(px, py, dx, dy)
-            blocked = not (
+            lo, hi = self._with_stone(px, py, lambda: self._span(px, py, dx, dy))
+            if hi - lo + 1 != WIN_LEN - 1 or not (lo <= -step <= hi):
+                continue
+            if not (
                 self._same(px, py, dx, dy, lo - 1, EMPTY)
                 and self._same(px, py, dx, dy, hi + 1, EMPTY)
-            )
-            self.cells[py * self.size + px] = EMPTY
-            if not blocked and hi - lo + 1 == WIN_LEN - 1 and lo <= -step <= hi:
-                points.append((px, py))
+            ):
+                continue
+            if depth < MAX_FORBIDDEN_DEPTH and self._with_stone(
+                px, py, lambda: self._forbidden(px, py, memo, depth + 1)
+            ) is not None:
+                continue
+            points.append((px, py))
         return points
 
     # ------------------------------------------------------------------ misc
 
     def full(self) -> bool:
         return self.played >= self.size * self.size
-
-    def render(self) -> str:
-        """Human-readable snapshot for logs and the local CLI."""
-        header = "   " + "".join(f"{x % 10}" for x in range(self.size))
-        rows = [header]
-        for y in range(self.size):
-            line = "".join(
-                " ." if self.at(x, y) == EMPTY else (" X" if self.at(x, y) == BLACK else " O")
-                for x in range(self.size)
-            )
-            rows.append(f"{y:2d} {line}")
-        return "\n".join(rows)

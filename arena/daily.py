@@ -40,10 +40,19 @@ SCHEMA_VERSION = 1
 # deterministic programs would otherwise be one board repeated five times each
 # way, so the referee supplies the openings (see arena.referee.play_series).
 DEFAULT_GAMES = 10
+# Ceiling on ``--games``.  A series is the unit of scoring, so an unbounded value
+# only ever costs CI minutes: the workflow's own timeout would kill the job with
+# no result at all, which is worse than a shorter series.
+MAX_GAMES = 40
 RATINGS_TIMEOUT_S = 20
 # Mirrors server.elo.DEFAULT_RATING.  The two trees are deployed separately, so
 # the constant is repeated rather than imported across the boundary.
 DEFAULT_RATING = 1500.0
+
+
+def game_count(requested: int) -> int:
+    """Clamp ``--games`` to a series a single job can actually finish."""
+    return min(max(1, requested), MAX_GAMES)
 
 
 def load_roster(root: Path, variant: Variant) -> list[str]:
@@ -166,7 +175,7 @@ def build_payload(
     opponent: str | None,
     pr_number: int,
     score: float,
-    games: list,
+    games: list[dict],
     errors: list[str],
     warnings: list[str],
     status: str,
@@ -195,14 +204,27 @@ def build_payload(
     }
 
 
-def read_submitted(directory: Path) -> dict[str, str]:
-    """Entry files the pull request shipped, keyed by variant."""
+def read_submitted(directory: Path, author: str) -> tuple[dict[str, str], list[str]]:
+    """Entry files the pull request shipped, keyed by variant.
+
+    A file that cannot be decoded is reported instead of raised.  Letting
+    ``UnicodeDecodeError`` escape used to abort the whole job before
+    ``result.json`` was written, which is the worst possible outcome: the pull
+    request got no comment at all, only a red job the author cannot interpret.
+    """
     submitted: dict[str, str] = {}
+    errors: list[str] = []
     for variant in VARIANTS.values():
         path = directory / variant.entry
-        if path.is_file():
+        if not path.is_file():
+            continue
+        try:
             submitted[variant.key] = path.read_text("utf-8")
-    return submitted
+        except UnicodeDecodeError as exc:
+            errors.append(f"{entry_path(author, variant)}: must be valid UTF-8 ({exc})")
+        except OSError as exc:
+            errors.append(f"{entry_path(author, variant)}: could not be read ({exc})")
+    return submitted, errors
 
 
 def run(args: argparse.Namespace) -> int:
@@ -211,18 +233,23 @@ def run(args: argparse.Namespace) -> int:
         for line in args.changed_files.read_text("utf-8").splitlines()
         if line.strip()
     ]
-    submitted = read_submitted(args.challenger_dir)
+    submitted, read_errors = read_submitted(args.challenger_dir, args.author)
     overrides = {
         entry_path(args.author, variant): submitted[variant.key]
         for variant in VARIANTS.values()
         if variant.key in submitted
     }
     warnings, errors = validate(args.root, args.author, relatives, overrides=overrides)
+    errors.extend(read_errors)
 
     targets = entry_variants(relatives, args.author)
     for variant in targets:
-        if variant.key not in submitted:
-            errors.append(f"{entry_path(args.author, variant)}: the submitted program could not be read")
+        if variant.key in submitted:
+            continue
+        entry = entry_path(args.author, variant)
+        if any(entry in error for error in read_errors):
+            continue
+        errors.append(f"{entry}: the submitted program could not be read")
 
     payloads: list[dict] = []
 
@@ -245,21 +272,24 @@ def run(args: argparse.Namespace) -> int:
         return 0 if all(payload["status"] != "rejected" for payload in payloads) else 1
 
     if errors:
-        payloads.append(
-            build_payload(
-                author=args.author,
-                commit=args.commit,
-                base_sha=args.base_sha,
-                opponent=None,
-                pr_number=args.pr_number,
-                score=0.0,
-                games=[],
-                errors=errors,
-                warnings=warnings,
-                status="rejected",
-                variant=targets[0] if targets else VARIANTS[DEFAULT_VARIANT],
+        # One payload per touched board, so the comment lands under the variant
+        # the problem is actually about instead of always under the first one.
+        for variant in targets or [VARIANTS[DEFAULT_VARIANT]]:
+            payloads.append(
+                build_payload(
+                    author=args.author,
+                    commit=args.commit,
+                    base_sha=args.base_sha,
+                    opponent=None,
+                    pr_number=args.pr_number,
+                    score=0.0,
+                    games=[],
+                    errors=errors,
+                    warnings=warnings,
+                    status="rejected",
+                    variant=variant,
+                )
             )
-        )
         return emit()
 
     seed = match_seed(args.pr_number, args.commit)
@@ -315,11 +345,33 @@ def play_variant(
         )
 
     challenger = PlayerSource(args.author, submitted[variant.key])
-    rival = PlayerSource(
-        opponent, (args.root / "players" / opponent / variant.entry).read_text("utf-8")
-    )
+    try:
+        rival_code = (args.root / "players" / opponent / variant.entry).read_text("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        # The opponent's file is part of the trusted tree, so this is a broken
+        # repository, not the author's mistake.  Report it without blocking the
+        # pull request: a match with no games is recorded and never scored.
+        warnings.append(
+            f"players/{opponent}/{variant.entry} could not be read, so this board "
+            f"was not played: {exc}"
+        )
+        print(f"{variant.key}: opponent unreadable, nothing to play", file=sys.stderr)
+        return build_payload(
+            author=args.author,
+            commit=args.commit,
+            base_sha=args.base_sha,
+            opponent=opponent,
+            pr_number=args.pr_number,
+            score=0.0,
+            games=[],
+            errors=[],
+            warnings=warnings,
+            status="ok",
+            variant=variant,
+        )
+    rival = PlayerSource(opponent, rival_code)
     results = play_series(
-        challenger, rival, sandbox, games=max(1, args.games), variant=variant
+        challenger, rival, sandbox, games=game_count(args.games), variant=variant
     )
 
     score, wins, losses = summarise(results)
@@ -378,7 +430,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--output", type=Path, default=Path("result.json"))
-    parser.add_argument("--games", type=int, default=DEFAULT_GAMES)
+    parser.add_argument(
+        "--games",
+        type=int,
+        default=DEFAULT_GAMES,
+        help=f"games per board (default {DEFAULT_GAMES}, at most {MAX_GAMES})",
+    )
     parser.add_argument("--sandbox", choices=("docker", "local"), default="docker")
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     return run(parser.parse_args(argv))

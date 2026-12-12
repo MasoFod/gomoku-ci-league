@@ -315,6 +315,43 @@ class RefereeTests(unittest.TestCase):
         self.assertEqual(result.to_dict()["variant"], "big_renju")
         self.assertEqual((result.winner, result.reason), ("black", REASON_FIVE))
 
+    def test_a_players_stderr_rides_along_with_the_verdict(self):
+        # stderr never affects the outcome, but it is the only place a player can
+        # see its own traceback, so the tail is kept for the pull request comment.
+        black = scripted("black-bot", [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)])
+        white = raw(
+            "white-bot",
+            "import sys\n"
+            "sys.stderr.write('boom\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdin.readline()\n"
+            "sys.stdin.readline()\n"
+            "for _ in sys.stdin:\n"
+            "    sys.stdout.write('0 1' + chr(10))\n"
+            "    sys.stdout.flush()\n",
+        )
+        result = play_game(black, white, self.sandbox)
+        self.assertEqual(result.winner, "black")
+        self.assertIn("boom", result.stderr.get("white", ""))
+        self.assertNotIn("black", result.stderr, "a quiet player adds nothing")
+
+    def test_stderr_is_bounded(self):
+        noisy = raw(
+            "noisy-bot",
+            "import sys\n"
+            "for _ in range(20000):\n"
+            "    sys.stderr.write('x' * 100 + chr(10))\n"
+            "sys.stderr.flush()\n"
+            "sys.stdin.readline()\n"
+            "sys.stdin.readline()\n"
+            "for _ in sys.stdin:\n"
+            "    sys.stdout.write('0 1' + chr(10))\n"
+            "    sys.stdout.flush()\n",
+        )
+        black = scripted("black-bot", [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)])
+        result = play_game(black, noisy, self.sandbox)
+        self.assertLessEqual(len(result.stderr.get("white", "")), 800)
+
     def test_a_renju_forbidden_move_loses(self):
         # Black's fifth stone makes a live three across and down at once.
         black = scripted(

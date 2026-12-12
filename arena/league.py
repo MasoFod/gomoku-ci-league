@@ -17,7 +17,9 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,13 +38,18 @@ def fetch_roster(endpoint: str, kind: str, limit: int, variant: Variant) -> list
     path = "playoff" if kind == "playoff" else "rankings"
     url = f"{endpoint.rstrip('/')}/api/{path}?limit={limit}&variant={variant.key}"
     data = get_json(url, TIMEOUT_S)
-    if "players" in data and isinstance(data["players"], list):
-        entries = data["players"]
-    else:
-        entries = data
-    names = []
-    for entry in entries:
-        names.append(entry["login"] if isinstance(entry, dict) else str(entry))
+    # ``/api/rankings`` answers ``{"players": [{...}]}`` and ``/api/playoff``
+    # answers ``{"players": ["login"]}``.  Anything else -- an error document, a
+    # proxy's HTML page -- is a broken response, not a roster: iterating a dict
+    # here would turn its keys into player names and fail much later with a
+    # misleading "file is missing".
+    if not isinstance(data, dict) or not isinstance(data.get("players"), list):
+        raise ValueError(f"{url} did not return a roster: {str(data)[:200]}")
+    names: list[str] = []
+    for entry in data["players"]:
+        login = entry.get("login") if isinstance(entry, dict) else entry
+        if isinstance(login, str) and login:
+            names.append(login)
     return names
 
 
@@ -60,7 +67,7 @@ def roster_from(payload: dict, kind: str, limit: int, variant_key: str) -> list[
 def load_player(root: Path, login: str, variant: Variant) -> PlayerSource:
     entry = root / "players" / login / variant.entry
     if not entry.is_file():
-        raise SystemExit(
+        raise FileNotFoundError(
             f"players/{login}/{variant.entry} is missing from the repository"
         )
     return PlayerSource(login, entry.read_text("utf-8"))
@@ -70,9 +77,37 @@ def write_results(path: Path, results: list[dict]) -> None:
     """Write the results collected so far.
 
     Called after every pairing: a job that is killed by its own timeout still
-    leaves a complete, parseable file covering the games that did finish.
+    leaves a complete, parseable file covering the games that did finish.  The
+    write goes through a sibling temporary file and ``os.replace`` so that a kill
+    in the middle of it cannot leave half a JSON document behind, which would
+    make the publish job reject the whole tournament.
     """
-    path.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    payload = json.dumps(results, indent=2, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp"
+    ) as handle:
+        handle.write(payload)
+        temporary = handle.name
+    try:
+        os.replace(temporary, path)
+    except OSError:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def run_stamp() -> str:
+    """Identity of this tournament run, used inside ``match_key``.
+
+    A date alone made a same-day rerun -- the usual response to a job that hit
+    its timeout -- collide with the first attempt: every pairing answered 409,
+    the run reported success, and no rating moved.  The workflow run id is stable
+    for one dispatch and different for the retry, which is exactly the semantics
+    wanted; outside Actions the clock stands in.
+    """
+    return os.environ.get("GITHUB_RUN_ID") or datetime.now(timezone.utc).strftime(
+        "%Y%m%dT%H%M%SZ"
+    )
 
 
 def run_tournament(
@@ -86,14 +121,25 @@ def run_tournament(
     results: list[dict] | None = None,
 ) -> list[dict]:
     rules = variant if variant is not None else VARIANTS["main"]
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = run_stamp()
     # Callers that walk several variants pass the list in, so that a job killed
     # by its timeout still leaves everything played so far on disk.
     results = results if results is not None else []
 
     for first, second in itertools.combinations(roster, 2):
-        a = load_player(root, first, rules)
-        b = load_player(root, second, rules)
+        try:
+            a = load_player(root, first, rules)
+            b = load_player(root, second, rules)
+        except (OSError, ValueError) as exc:
+            # A roster entry whose file was deleted after the snapshot was
+            # published.  Skipping the pairing keeps the rest of the round robin
+            # -- and the other three ladders -- running; aborting would throw
+            # away every game still to be played.
+            print(
+                f"{kind}/{rules.key}: skipping {first} vs {second}: {exc}",
+                file=sys.stderr,
+            )
+            continue
         played = play_series(a, b, sandbox, games=max(2, games), variant=rules)
         score, wins, losses = summarise(played)
         draws = len(played) - wins - losses
@@ -178,10 +224,16 @@ def main(argv: list[str] | None = None) -> int:
     with Sandbox(mode=args.sandbox, image=args.image) as sandbox:
         for key in keys:
             variant = VARIANTS[key]
-            if snapshot is not None:
-                roster = roster_from(snapshot, args.kind, args.limit, variant.key)
-            else:
-                roster = fetch_roster(args.endpoint, args.kind, args.limit, variant)
+            try:
+                if snapshot is not None:
+                    roster = roster_from(snapshot, args.kind, args.limit, variant.key)
+                else:
+                    roster = fetch_roster(args.endpoint, args.kind, args.limit, variant)
+            except (OSError, ValueError) as exc:
+                # One unreachable ladder must not cancel the others: the run has
+                # already been paid for and the remaining ladders are independent.
+                print(f"{variant.key}: no roster ({exc}), skipping", file=sys.stderr)
+                continue
             if len(roster) < 2:
                 print(
                     f"not enough registered players for {variant.key}, skipping",

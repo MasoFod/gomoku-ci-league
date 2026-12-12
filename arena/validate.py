@@ -63,6 +63,9 @@ FORBIDDEN_MODULES = {
     "multiprocessing",
     "shutil",
     "pty",
+    # ``importlib`` reaches the modules above at runtime, and ``builtins``
+    # re-exports the forbidden builtins under a different name.
+    "importlib",
 }
 
 FORBIDDEN_BUILTINS = {
@@ -92,25 +95,64 @@ FORBIDDEN_CALL_PREFIXES = (
     "os.setgid",
     "os.chroot",
     "os.putenv",
+    "os.open",
+    "os.rename",
+    "os.replace",
+    "os.symlink",
+    "os.truncate",
+    "os.dup2",
     "io.open",
+    # ``builtins`` is not banned as a module (``builtins.print`` is harmless),
+    # but the names it re-exports are the same escape hatches under a new path.
+    "builtins.eval",
+    "builtins.exec",
+    "builtins.compile",
+    "builtins.__import__",
+    "builtins.open",
+    "builtins.input",
+    "builtins.breakpoint",
 )
 
 
-def _call_name(node: ast.AST) -> str:
+def _import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Map a local name to the dotted name it was imported from.
+
+    Without this, ``from os import system`` hides the call behind a bare name and
+    slips past the deny-list.  ``import os.path`` keeps the binding ``os``.
+    """
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    root = alias.name.split(".")[0]
+                    aliases[root] = root
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or not node.module:
+                continue
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return aliases
+
+
+def _call_name(node: ast.AST, aliases: dict[str, str]) -> str:
     if isinstance(node, ast.Name):
-        return node.id
+        return aliases.get(node.id, node.id)
     if isinstance(node, ast.Attribute):
-        base = _call_name(node.value)
+        base = _call_name(node.value, aliases)
         return f"{base}.{node.attr}" if base else node.attr
     return ""
 
 
 def _hazardous_calls(tree: ast.AST) -> list[str]:
+    aliases = _import_aliases(tree)
     hits: set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        name = _call_name(node.func)
+        name = _call_name(node.func, aliases)
         if name in FORBIDDEN_BUILTINS:
             hits.add(name)
         for prefix in FORBIDDEN_CALL_PREFIXES:
@@ -185,6 +227,11 @@ def check_file(absolute: Path, relative: str, author: str) -> list[str]:
         source = absolute.read_text("utf-8")
     except UnicodeDecodeError as exc:
         raise Rejection(f"{relative}: must be valid UTF-8 ({exc})") from exc
+    except OSError as exc:
+        # A directory in place of the entry, a permission error or a file that
+        # vanished between the diff and the read is still the author's problem to
+        # see, not a traceback in the job log.
+        raise Rejection(f"{relative}: could not be read ({exc})") from exc
     return check_source(relative, source, author)
 
 

@@ -33,16 +33,17 @@ Draft PRs are not played until they are marked ready for review. Once a match is
 - the report for each variant is posted as a PR comment;
 - if every variant passes, the PR is squash-merged automatically.
 
-Quotas: each commit is dispatched at most twice; each author gets at most 6 dispatches and at most 3 scored PRs per day. Pushing to a PR that has already scored does not trigger a rematch.
+Quotas: each commit is dispatched at most twice; each author gets at most 6 dispatches and at most 3 scored PRs per day. A board that already scored cannot score again, so a multi-board pull request can be fixed one entry at a time.
 
 ## Program requirements
 
 - A single Python 3 file, standard library only, running on a digest-pinned `python:3.12-slim`.
 - At most 64 KiB, UTF-8 encoded.
 - Only the entry files listed above may exist under `players/<login>/`; no other files.
-- A fresh process is started for every game, so do not rely on cross-game state. `stderr` is discarded and may be used for debugging.
-- Forbidden imports: `ctypes`, `subprocess`, `socket`, `multiprocessing`, `shutil`, `pty`.
-- Forbidden calls: `eval`, `exec`, `compile`, `__import__`, `open`, `input`, `breakpoint`, and `os.system`, `os.popen`, `os.fork`, `os.exec*`, `os.spawn*`, `os.kill`, `os.remove`, `os.unlink`, `os.rmdir`, `os.mkdir`, `os.chmod`, `os.chown`, `os.setuid`, `os.setgid`, `os.chroot`, `os.putenv`, `io.open`.
+- A fresh process is started for every game, so do not rely on cross-game state. `stderr` never affects the outcome, but the last 800 characters of each game are quoted in the pull request comment, which is the easiest way to debug.
+- Forbidden imports: `ctypes`, `subprocess`, `socket`, `multiprocessing`, `shutil`, `pty`, `importlib`.
+- Forbidden calls: `eval`, `exec`, `compile`, `__import__`, `open`, `input`, `breakpoint` (including their `builtins.*` spellings), and `os.system`, `os.popen`, `os.fork`, `os.exec*`, `os.spawn*`, `os.kill`, `os.remove`, `os.unlink`, `os.rmdir`, `os.mkdir`, `os.chmod`, `os.chown`, `os.setuid`, `os.setgid`, `os.chroot`, `os.putenv`, `os.open`, `os.rename`, `os.replace`, `os.symlink`, `os.truncate`, `os.dup2`, `io.open`. Aliased imports such as `from os import system` are resolved too.
+- That list only keeps obvious escape tools away from the sandbox; the container is what actually enforces isolation. Do not rely on the list being exhaustive.
 - Sandbox limits: no network, read-only root filesystem, non-root, no capabilities, 256 MB memory, 64 PIDs, 1 CPU.
 
 ## Protocol
@@ -72,7 +73,8 @@ referee -> program   EOF                        # the game is over
 
 - Free-style: five or more in a row wins for either colour; a full board with no winner is a draw.
 - Renju: Black wins with exactly five. An overline (six or more), a double-four, or a double-three is forbidden for Black and loses immediately. White wins with five or more, overline included.
-- Every game starts from a short referee-placed opening (two or four stones), so both players see the same position before either moves.
+- The forbidden-move test follows the RIF recursion: a three only counts when one more stone would turn it into an open four *and that stone is itself legal*, so a false three whose continuation runs through a double three or a double four does not count towards a double three. Fours need no recursion — the stone that completes one always makes five, and a five is never forbidden.
+- Every game starts from a short referee-placed opening (two or four stones), so both players see the same position before either moves. Each opening is used once per series; the book is reshuffled only when a series is longer than it.
 - 10 games per variant, with colours alternating; each pair of consecutive games shares an opening and swaps colours.
 
 ## Local testing

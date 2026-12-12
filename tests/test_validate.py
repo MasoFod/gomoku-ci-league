@@ -102,11 +102,49 @@ class ValidateTests(unittest.TestCase):
             _, errors = validate.validate(self.root, "alice", [rel])
             self.assertTrue(errors, body)
 
+    def test_rejects_an_escape_call_hidden_behind_an_import_alias(self):
+        # ``from os import system`` binds a bare name; a deny-list that only
+        # understands attribute chains used to let it straight through.
+        cases = [
+            "from os import system\nsystem('id')\n",
+            "from os import remove as rm\nrm('/etc/passwd')\n",
+            "from os import execv\nexecv('/bin/sh', [])\n",
+            "import builtins\nbuiltins.eval('1')\n",
+            "from builtins import open\nopen('/etc/passwd')\n",
+            "import os\nos.rename('a', 'b')\n",
+        ]
+        for body in cases:
+            rel = self.write("players/alice/main.py", body)
+            _, errors = validate.validate(self.root, "alice", [rel])
+            self.assertTrue(errors, body)
+
+    def test_rejects_importlib_as_a_way_around_the_module_list(self):
+        rel = self.write(
+            "players/alice/main.py",
+            "import importlib\nimportlib.import_module('subprocess')\n",
+        )
+        _, errors = validate.validate(self.root, "alice", [rel])
+        self.assertTrue(any("not available to players" in e for e in errors))
+
     def test_allows_ordinary_standard_library_use(self):
         body = "import sys\nimport os\nprint(os.getpid())\nsys.exit(0)\n"
         rel = self.write("players/alice/main.py", body)
         _, errors = validate.validate(self.root, "alice", [rel])
         self.assertEqual(errors, [])
+
+    def test_allows_aliased_standard_library_use(self):
+        body = "from sys import stdin as stream\nimport os.path as p\nprint(p.join('a', 'b'))\n"
+        rel = self.write("players/alice/main.py", body)
+        _, errors = validate.validate(self.root, "alice", [rel])
+        self.assertEqual(errors, [])
+
+    def test_a_path_that_is_not_a_readable_file_is_a_rejection(self):
+        # A directory where the entry should be: the author gets a message, not a
+        # traceback in the job log.
+        target = self.root / "players" / "alice" / "main.py"
+        target.mkdir(parents=True)
+        _, errors = validate.validate(self.root, "alice", ["players/alice/main.py"])
+        self.assertTrue(any("players/alice/main.py" in e for e in errors))
 
 
 if __name__ == "__main__":

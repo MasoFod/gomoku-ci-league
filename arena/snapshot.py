@@ -28,10 +28,22 @@ SNAPSHOT_SCHEMA = 1
 
 
 def read(path: Path) -> dict:
-    """Load a snapshot file, rejecting anything that is not one."""
+    """Load a snapshot file, rejecting anything that is not one.
+
+    The ``schema`` field is checked rather than ignored: a server that starts
+    writing a newer layout must degrade this reader to "no ratings" instead of
+    having the old parser silently misread the new file.  ``bool`` is refused as
+    a number because ``isinstance(True, int)`` would otherwise let ``games:
+    true`` rank as one game.
+    """
     payload = json.loads(Path(path).read_text("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("a snapshot must be a JSON object")
+    schema = payload.get("schema")
+    if schema != SNAPSHOT_SCHEMA:
+        raise ValueError(
+            f"snapshot schema is {schema!r}, this reader understands {SNAPSHOT_SCHEMA}"
+        )
     variants = payload.get("variants")
     if not isinstance(variants, dict):
         raise ValueError("a snapshot must carry a 'variants' object")
@@ -49,9 +61,13 @@ def rows(payload: dict, variant_key: str) -> list[tuple[str, float, int]]:
             continue
         rating = entry.get("rating")
         games = entry.get("games", 0)
-        if isinstance(rating, (int, float)) and isinstance(games, int):
-            parsed.append((login, float(rating), games))
+        if _is_number(rating) and _is_number(games) and not isinstance(games, bool):
+            parsed.append((login, float(rating), int(games)))
     return parsed
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def ratings(payload: dict, variant_key: str) -> dict[str, float]:

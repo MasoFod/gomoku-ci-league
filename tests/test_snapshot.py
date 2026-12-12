@@ -59,6 +59,33 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot.read(self.path)
 
+    def test_a_newer_schema_is_refused_rather_than_misread(self):
+        # The module promises to degrade to "no ratings" instead of guessing.  A
+        # reader that ignored ``schema`` would parse a v2 file as if it were v1.
+        payload = dict(SNAPSHOT, schema=2)
+        self.path.write_text(json.dumps(payload), "utf-8")
+        with self.assertRaises(ValueError):
+            snapshot.read(self.path)
+
+    def test_a_missing_schema_is_refused(self):
+        payload = {key: value for key, value in SNAPSHOT.items() if key != "schema"}
+        self.path.write_text(json.dumps(payload), "utf-8")
+        with self.assertRaises(ValueError):
+            snapshot.read(self.path)
+
+    def test_a_boolean_is_not_a_game_count(self):
+        # ``isinstance(True, int)`` is true, so ``games: true`` used to rank as
+        # one game and win ties it should have lost.
+        payload = {
+            "schema": 1,
+            "variants": {"main": {"alice": {"rating": 1500.0, "games": True}}},
+        }
+        self.assertEqual(snapshot.rows(payload, "main"), [])
+
+    def test_a_broken_snapshot_falls_back_to_the_api(self):
+        self.path.write_text('{"schema": 2, "variants": {}}', "utf-8")
+        self.assertEqual(load_ratings(self.path, "", MAIN), {})
+
     def test_the_draw_reads_the_snapshot_before_the_api(self):
         # The endpoint here cannot answer, so anything but an empty mapping
         # proves the file was used.

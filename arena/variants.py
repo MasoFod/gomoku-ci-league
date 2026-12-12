@@ -53,12 +53,3 @@ def get(key: str) -> Variant:
         raise ValueError(
             f"unknown variant {key!r}; choose from {', '.join(VARIANTS)}"
         ) from None
-
-
-def by_entry(filename: str) -> Variant | None:
-    """The variant an entry file name belongs to, or None for any other file."""
-    lowered = filename.lower()
-    for variant in VARIANTS.values():
-        if variant.entry.lower() == lowered:
-            return variant
-    return None

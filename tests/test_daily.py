@@ -6,7 +6,15 @@ import unittest
 from pathlib import Path
 
 from arena import variants
-from arena.daily import DEFAULT_GAMES, fetch_ratings, load_roster, main, pick_opponent
+from arena.daily import (
+    DEFAULT_GAMES,
+    MAX_GAMES,
+    fetch_ratings,
+    game_count,
+    load_roster,
+    main,
+    pick_opponent,
+)
 
 # Deliberately inline: the test suite must not depend on which players happen to
 # be registered in the repository.  It plays the corner, which no opening in the
@@ -160,6 +168,46 @@ class DailyTests(unittest.TestCase):
         ratings = {"bob": 1200.0}
         picks = {pick_opponent(roster, "alice", f"d{i}", ratings) for i in range(200)}
         self.assertEqual(picks, {"bob", "carol"})
+
+    def test_a_submission_that_is_not_utf8_is_reported_not_raised(self):
+        # This used to abort the job before result.json existed, so the author
+        # got no comment at all -- only a red run.
+        (self.incoming / "main.py").write_bytes(b"\xff\xfe\x00m")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.invoke()
+        self.assertEqual(code, 1)
+        payload = self.payloads()[0]
+        self.assertEqual(payload["status"], "rejected")
+        self.assertTrue(any("UTF-8" in error for error in payload["errors"]))
+
+    def test_a_rejection_names_every_touched_board(self):
+        self.write("players/alice/renju.py", SAMPLE_BOT)
+        (self.incoming / "renju.py").write_text(SAMPLE_BOT, "utf-8")
+        (self.incoming / "main.py").write_bytes(b"\xff\xfe")
+        self.changed.write_text(
+            "players/alice/main.py\nplayers/alice/renju.py\n", "utf-8"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.invoke()
+        payloads = self.payloads()
+        self.assertEqual({payload["variant"] for payload in payloads}, {"main", "renju"})
+        self.assertTrue(all(payload["status"] == "rejected" for payload in payloads))
+
+    def test_an_unreadable_opponent_does_not_break_the_pull_request(self):
+        (self.root / "players" / "example-bot" / "main.py").write_bytes(b"\xff\xfe")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.invoke()
+        self.assertEqual(code, 0, "the author is not at fault for a broken opponent")
+        payload = self.payloads()[0]
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["games"], [])
+        self.assertTrue(any("opponent" in w or "example-bot" in w for w in payload["warnings"]))
+
+    def test_the_game_count_is_clamped(self):
+        self.assertEqual(game_count(0), 1)
+        self.assertEqual(game_count(-5), 1)
+        self.assertEqual(game_count(4), 4)
+        self.assertEqual(game_count(MAX_GAMES * 10), MAX_GAMES)
 
     def test_equal_ratings_do_not_collapse_to_one_opponent(self):
         roster = ["alice", "bob", "carol"]

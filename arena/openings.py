@@ -54,18 +54,20 @@ def place(size: int, offsets: Opening) -> Opening:
     return tuple((cx + dx, cy + dy) for dx, dy in offsets)
 
 
-def validate(opening: Opening, size: int) -> None:
+def validate(opening: Opening, size: int, renju: bool = False) -> None:
     """Reject an opening the referee could not place on a fresh board.
 
     Called for every game rather than once at import: the book is plain data and
-    a future entry may be added by someone who never read this file.
+    a future entry may be added by someone who never read this file.  ``renju``
+    is checked too, so an entry that would hand black a forbidden shape is caught
+    before it reaches a real game.
     """
     if len(opening) % 2:
         raise ValueError(
             "an opening must hold an even number of stones, so that black is to "
             f"move once it is placed; got {len(opening)}"
         )
-    board = Board(size)
+    board = Board(size, renju)
     for index, (x, y) in enumerate(opening):
         color = BLACK if index % 2 == 0 else WHITE
         try:
@@ -75,6 +77,12 @@ def validate(opening: Opening, size: int) -> None:
         if board.wins(x, y):
             raise ValueError(
                 f"opening stone {index + 1} at ({x}, {y}) already completes five in a row"
+            )
+        forbidden = board.forbidden(x, y)
+        if forbidden is not None:
+            raise ValueError(
+                f"opening stone {index + 1} at ({x}, {y}) is a forbidden {forbidden} "
+                "for black"
             )
 
 
@@ -92,9 +100,21 @@ def plan(count: int, size: int, rng: random.Random | None = None) -> list[Openin
     if count <= 0:
         return []
     chooser = rng if rng is not None else random.SystemRandom()
+    # Shuffle the book instead of sampling with replacement: the book is small
+    # (six entries) and a ten-game series asks for five openings, so drawing with
+    # replacement would regularly hand the same position to three pairs and
+    # defeat the point of drawing at all.  A series longer than the book starts a
+    # fresh cycle rather than repeating an entry twice inside one cycle.
+    pool = list(BOOK)
+    chooser.shuffle(pool)
     drawn: list[Opening] = []
+    index = 0
     while len(drawn) < count:
-        opening = place(size, chooser.choice(BOOK))
+        if index >= len(pool):
+            chooser.shuffle(pool)
+            index = 0
+        opening = place(size, pool[index])
+        index += 1
         drawn.append(opening)
         drawn.append(opening)
     return drawn[:count]

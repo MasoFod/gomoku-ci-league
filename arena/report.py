@@ -38,7 +38,13 @@ RETRY_DELAYS_S = (2.0, 5.0, 10.0)
 
 
 def fetch_oidc_token(audience: str) -> str | None:
-    """Mint a GitHub OIDC token, or return None when not running in Actions."""
+    """Mint a GitHub OIDC token, or return None when it is not available.
+
+    None is returned for every failure, not only for "not running in Actions":
+    the caller falls back to HMAC, and a minting endpoint that is briefly down
+    must not turn into a traceback that loses an already-played result.  The
+    same applies to a malformed response body.
+    """
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
     bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if not url or not bearer:
@@ -48,8 +54,13 @@ def fetch_oidc_token(audience: str) -> str | None:
         f"{url}{separator}audience={audience}",
         headers={"Authorization": f"bearer {bearer}"},
     )
-    with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
-        return json.load(response)["value"]
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+            token = json.load(response)["value"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"could not mint an OIDC token, falling back to HMAC: {exc}", file=sys.stderr)
+        return None
+    return token if isinstance(token, str) and token else None
 
 
 def sign(key: str, body: bytes, timestamp: str) -> str:
@@ -84,6 +95,9 @@ def post_once(endpoint: str, body: bytes, headers: dict) -> tuple[int, str]:
     except urllib.error.URLError as exc:
         # Unreachable is exactly as retryable as a 502 from a cold proxy.
         return 0, str(exc.reason)
+    except TimeoutError as exc:
+        # The connection came up but the response did not: same retry class.
+        return 0, f"timed out: {exc}"
 
 
 def post(
@@ -116,7 +130,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
-    data = json.loads(args.result.read_text("utf-8"))
+    try:
+        data = json.loads(args.result.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        # The artifact is produced by the unprivileged job, which may have died
+        # before writing it.  A readable message beats a traceback in the log.
+        print(f"could not read {args.result}: {exc}", file=sys.stderr)
+        return 2
     payloads = data if isinstance(data, list) else [data]
     oidc_token = fetch_oidc_token(args.audience)
     hmac_key = os.environ.get("ARENA_HMAC_KEY") or None
@@ -133,6 +153,10 @@ def main(argv: list[str] | None = None) -> int:
 
     failures = 0
     for payload in payloads:
+        if not isinstance(payload, dict):
+            failures += 1
+            print(f"skipping a payload that is not an object: {payload!r}"[:300])
+            continue
         key = payload.get("match_key", "?")
         if not payload.get("opponent"):
             # Validation rejections and a variant with no registered opponent

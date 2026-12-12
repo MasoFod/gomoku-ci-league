@@ -40,6 +40,11 @@ def get_json(
     ``URLError`` are both ``OSError``; bad JSON is ``ValueError``), so callers
     keep the handling they already have: ``arena.daily`` degrades to "no
     ratings", ``arena.league`` fails loudly with the status in the message.
+
+    A truncated body is retried too.  A CDN that answers 200 with half a document
+    (or with an HTML error page) raises ``ValueError`` from ``json.load``, which
+    is exactly the transient edge fault the status list is about; and a timeout
+    while *reading* the body is a bare ``TimeoutError``, not a ``URLError``.
     """
     request = urllib.request.Request(
         url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
@@ -58,5 +63,8 @@ def get_json(
             last = exc
         except urllib.error.URLError as exc:
             last = exc
-    assert last is not None
+        except (TimeoutError, ValueError) as exc:
+            last = exc
+    if last is None:  # pragma: no cover - the loop always runs at least once
+        raise RuntimeError(f"{url}: no attempt was made")
     raise last

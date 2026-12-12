@@ -2,10 +2,16 @@
 
 __all__ = [
     "board",
+    "daily",
+    "http",
+    "league",
+    "local",
     "openings",
     "protocol",
-    "sandbox",
     "referee",
-    "local",
+    "report",
+    "sandbox",
+    "snapshot",
+    "validate",
     "variants",
 ]

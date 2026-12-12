@@ -48,8 +48,12 @@ def docker_run_arguments(
     """The full container invocation for one player.
 
     Kept as a pure function so the hardening flags can be asserted in tests
-    without a Docker daemon.
+    without a Docker daemon.  ``-v`` parses on ``:`` and ``,``, so a temporary
+    directory containing either would be split into extra fields and could mount
+    something else entirely; the caller's ``TMPDIR`` decides that path.
     """
+    if ":" in workdir or "," in workdir:
+        raise ValueError(f"temporary directory is not safe to mount: {workdir!r}")
     return [
         "docker", "run", "--rm", "-i",
         "--name", name,
@@ -93,6 +97,7 @@ class Sandbox:
         os.chmod(self._root, 0o755)
         self._containers: set[str] = set()
         self._by_proc: dict[subprocess.Popen, str] = {}
+        self._workdirs: dict[subprocess.Popen, str] = {}
 
     def __enter__(self) -> "Sandbox":
         return self
@@ -105,7 +110,9 @@ class Sandbox:
 
         Killing the ``docker run`` client does not necessarily stop the
         container, so timed-out games are reaped explicitly here and, per game,
-        in :meth:`release`.
+        in :meth:`release`.  Local-mode processes get the same treatment: without
+        it, an exception path that missed ``release`` leaves an orphan whose
+        working directory is deleted underneath it.
         """
         if self.mode == "docker":
             for name in tuple(self._containers):
@@ -115,8 +122,16 @@ class Sandbox:
                     stderr=subprocess.DEVNULL,
                     check=False,
                 )
-            self._containers.clear()
-            self._by_proc.clear()
+        for proc in tuple(self._workdirs):
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        self._containers.clear()
+        self._by_proc.clear()
+        self._workdirs.clear()
         shutil.rmtree(self._root, ignore_errors=True)
 
     def spawn(self, player: PlayerSource) -> subprocess.Popen:
@@ -137,17 +152,29 @@ class Sandbox:
             cmd = [sys.executable, "-I", "-B", entry]
             cwd = workdir
 
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=cwd,
-            text=True,
-            bufsize=1,
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                # Captured rather than discarded: the referee keeps the last few
+                # hundred characters so a player can see its own traceback in the
+                # pull request comment.  A reader thread bounds the memory.
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                text=True,
+                bufsize=1,
+            )
+        except OSError:
+            # Nothing was started, so nothing will ever call release() for it.
+            if name is not None:
+                self._containers.discard(name)
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise
+
         if name is not None:
             self._by_proc[proc] = name
+        self._workdirs[proc] = workdir
         return proc
 
     def release(self, proc: subprocess.Popen) -> None:
@@ -173,3 +200,8 @@ class Sandbox:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
+        # One directory per game per player: a 28-pair round robin is a hundred
+        # of them, and nothing else ever collects them before close().
+        workdir = self._workdirs.pop(proc, None)
+        if workdir is not None:
+            shutil.rmtree(workdir, ignore_errors=True)

@@ -33,16 +33,17 @@ Draft PR 在标记为 ready for review 后才会开赛。开赛后流程如下�
 - 在 PR 中回复各赛项的战报；
 - 所有赛项均通过时自动 squash merge。
 
-配额：同一 commit 最多派发 2 次；每位作者每天最多 6 次派发、最多 3 个 PR 计分。已经得分的 PR 再 push 不会重赛。
+配额：同一 commit 最多派发 2 次；每位作者每天最多 6 次派发、最多 3 个 PR 计分。已经计分的赛项再 push 不会重复加分，所以多赛项 PR 可以只修没通过的那一项。
 
 ## 程序要求
 
 - 单文件 Python 3，仅使用标准库；运行于固定 digest 的 `python:3.12-slim`。
 - 文件不超过 64 KiB，UTF-8 编码。
 - `players/<login>/` 下只能有上表中的入口文件，不能有其他文件。
-- 每局都会启动新进程，不要依赖跨局状态；`stderr` 会被丢弃，可用于调试。
-- 禁止导入：`ctypes`、`subprocess`、`socket`、`multiprocessing`、`shutil`、`pty`。
-- 禁止调用：`eval`、`exec`、`compile`、`__import__`、`open`、`input`、`breakpoint`，以及 `os.system`、`os.popen`、`os.fork`、`os.exec*`、`os.spawn*`、`os.kill`、`os.remove`、`os.unlink`、`os.rmdir`、`os.mkdir`、`os.chmod`、`os.chown`、`os.setuid`、`os.setgid`、`os.chroot`、`os.putenv`、`io.open`。
+- 每局都会启动新进程，不要依赖跨局状态。`stderr` 不影响胜负，但每局最后 800 个字符会随战报贴进 PR，用来调试最方便。
+- 禁止导入：`ctypes`、`subprocess`、`socket`、`multiprocessing`、`shutil`、`pty`、`importlib`。
+- 禁止调用：`eval`、`exec`、`compile`、`__import__`、`open`、`input`、`breakpoint`（含 `builtins.*` 形式），以及 `os.system`、`os.popen`、`os.fork`、`os.exec*`、`os.spawn*`、`os.kill`、`os.remove`、`os.unlink`、`os.rmdir`、`os.mkdir`、`os.chmod`、`os.chown`、`os.setuid`、`os.setgid`、`os.chroot`、`os.putenv`、`os.open`、`os.rename`、`os.replace`、`os.symlink`、`os.truncate`、`os.dup2`、`io.open`。`from os import system` 这类别名写法同样会被识别。
+- 这份静态名单只负责把明显的逃逸工具挡在沙箱外，真正起作用的是容器本身：不要指望名单穷尽所有写法。
 - 沙箱限制：无网络、只读根文件系统、非 root、无 capabilities、256 MB 内存、64 个进程、1 CPU。
 
 ## 通信协议
@@ -72,7 +73,8 @@ Draft PR 在标记为 ready for review 后才会开赛。开赛后流程如下�
 
 - 无禁手：任意一方连成五子或更多即获胜；满盘无胜者为和棋。
 - Renju：黑棋恰好五连获胜；黑棋长连（六子及以上）、双四、双三为禁手，走出禁手立即判负。白棋五连及以上获胜（含长连）。
-- 每局由裁判放置一个短开局（2 或 4 子），双方看到相同局面后再落子。
+- 禁手判定按 RIF 规则递归求解：一个三只有在"再放一子能成活四、且那一子本身不是禁手"时才算三，所以假活三（后续点自身是双三/双四）不计入双三。四不需要递归——补成四的那一手必然成五，而五永远合法。
+- 每局由裁判放置一个短开局（2 或 4 子），双方看到相同局面后再落子。一轮系列里每个开局只用一次，开局不足时才重新洗牌。
 - 每个赛项打 10 局，双方颜色交替；相邻两局共用同一开局并交换黑白。
 
 ## 本地测试
