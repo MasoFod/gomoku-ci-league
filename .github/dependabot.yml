@@ -2,9 +2,15 @@ version: 2
 
 # The workflows in this repository run untrusted code in one job and hold the
 # league's secrets in another, so a stale action is a real risk rather than a
-# housekeeping detail.  Dependabot keeps the tags moving; pinning every action to
-# a commit SHA is the next step and needs the SHAs to come from a trusted source
-# rather than from a guess.
+# housekeeping detail.
+#
+# Two rules keep the pull requests useful instead of noisy:
+#
+# * one PR per ecosystem, not one per dependency;
+# * major bumps are left to a human.  ``actions/checkout`` v4 to v7 renames
+#   inputs and changes the Node runtime, and that has to be read, not merged
+#   because CI is green.  Security advisories still open a PR, because they are
+#   not filtered by the ``ignore`` list.
 updates:
   - package-ecosystem: github-actions
     directory: /
@@ -12,6 +18,13 @@ updates:
       interval: weekly
     commit-message:
       prefix: ci
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: pip
     directory: /operator
@@ -19,8 +32,10 @@ updates:
       interval: weekly
     commit-message:
       prefix: deps
-    # The league server talks to a SQLite file and a handful of endpoints; a
-    # major bump is a decision, not a chore.
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+    groups:
+      server:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

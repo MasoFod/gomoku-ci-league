@@ -20,6 +20,9 @@ class FakeClient:
     def dispatch(self, pr_number: int) -> None:
         self.calls.append(pr_number)
 
+    def pull_request_files(self, pr_number: int) -> list[str]:
+        return ["players/alice/main.py"]
+
 
 def sign(body: bytes) -> str:
     return "sha256=" + hmac.new(SECRET.encode("utf-8"), body, hashlib.sha256).hexdigest()

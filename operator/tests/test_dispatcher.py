@@ -10,14 +10,22 @@ from server.github import GitHubError
 class FakeClient:
     """Stands in for GitHubClient so tests never touch the network."""
 
-    def __init__(self, fail: bool = False):
+    def __init__(self, fail: bool = False, files=None):
         self.fail = fail
+        # ``files=None`` keeps the default submission; the string "boom" makes
+        # the listing itself fail.
+        self.files = ["players/alice/main.py"] if files is None else files
         self.calls: list[int] = []
 
     def dispatch(self, pr_number: int) -> None:
         if self.fail:
             raise GitHubError("boom")
         self.calls.append(pr_number)
+
+    def pull_request_files(self, pr_number: int) -> list[str]:
+        if self.files == "boom":
+            raise GitHubError("boom")
+        return self.files
 
 
 def payload(action="opened", number=7, draft=False, base="main", author="alice", head="sha1"):
@@ -41,8 +49,8 @@ class DispatcherTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def make(self, fail=False):
-        client = FakeClient(fail=fail)
+    def make(self, fail=False, files=None):
+        client = FakeClient(fail=fail, files=files)
         return Dispatcher(client, self.db, "main"), client
 
     def test_opened_dispatches(self):
@@ -137,6 +145,43 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(outcome.status, "skipped")
         self.assertIn("quota", outcome.reason)
         self.assertEqual(len(client.calls), DAILY_DISPATCH_LIMIT)
+
+    def test_a_bot_pull_request_is_skipped(self):
+        # Dependabot opens one pull request per dependency; none of them is a
+        # submission, and playing them burned a match job each.
+        dispatcher, client = self.make()
+        outcome = dispatcher.handle(
+            payload(author="dependabot[bot]", head="sha-dep"), "d-7", "opened"
+        )
+        self.assertEqual(outcome.status, "skipped")
+        self.assertIn("bot", outcome.reason)
+        self.assertEqual(client.calls, [])
+
+    def test_a_pull_request_that_touches_no_player_file_is_skipped(self):
+        dispatcher, client = self.make(files=["README.md", "arena/board.py"])
+        outcome = dispatcher.handle(payload(), "d-8", "opened")
+        self.assertEqual(outcome.status, "skipped")
+        self.assertIn("does not touch players/alice/", outcome.reason)
+        self.assertEqual(client.calls, [])
+
+    def test_a_pull_request_that_touches_the_player_directory_is_played(self):
+        dispatcher, client = self.make(files=["players/alice/renju.py", "README.md"])
+        outcome = dispatcher.handle(payload(), "d-9", "opened")
+        self.assertEqual(outcome.status, "dispatched")
+        self.assertEqual(client.calls, [7])
+
+    def test_a_failed_file_listing_does_not_drop_a_submission(self):
+        # Fail open: the match job re-validates the diff anyway, so an API blip
+        # must not silently discard a real request.
+        dispatcher, client = self.make(files="boom")
+        outcome = dispatcher.handle(payload(), "d-10", "opened")
+        self.assertEqual(outcome.status, "dispatched")
+        self.assertEqual(client.calls, [7])
+
+    def test_the_author_check_ignores_case(self):
+        dispatcher, client = self.make(files=["players/Alice/main.py"])
+        outcome = dispatcher.handle(payload(), "d-11", "opened")
+        self.assertEqual(outcome.status, "dispatched")
 
     def test_dispatch_failure_is_recorded(self):
         dispatcher, client = self.make(fail=True)

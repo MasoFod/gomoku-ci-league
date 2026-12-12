@@ -85,6 +85,26 @@ class GitHubClient:
         except GitHubError as exc:
             raise GitHubError(f"dispatch failed: {exc}", exc.status) from exc
 
+    def pull_request_files(self, number: int) -> list[str]:
+        """Paths a pull request touches, read from the API.
+
+        The webhook payload carries only a count, and the league has to know
+        whether the request is a submission at all before it spends a match job
+        on it.  Paged because a request may touch more than a hundred files.
+        """
+        paths: list[str] = []
+        for page in range(1, 6):
+            batch = self._request(
+                "GET",
+                f"/repos/{self.repository}/pulls/{number}/files?per_page=100&page={page}",
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            paths.extend(str(item.get("filename", "")) for item in batch)
+            if len(batch) < 100:
+                break
+        return paths
+
     def put_file(self, path: str, content: str, branch: str, message: str) -> None:
         """Make ``branch`` a single commit whose tree holds only ``path``.
 
