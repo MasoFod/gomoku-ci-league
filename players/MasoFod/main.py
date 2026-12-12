@@ -14,6 +14,12 @@ second four, or a second open three.  A stone that makes exactly five wins even
 when it would be forbidden in another direction, which is why the five check is
 made before the overline and double-threat counts.
 
+The test is the formal one, recursion included: a three only counts when the
+stone that would lengthen it into an open four is itself legal, so a false three
+whose continuation is a double three or a double four counts for nothing.  Fours
+are counted by their stones, which catches a double four on a single line
+(``X_XXX_X``) while leaving an open four as one four.
+
 Candidate order is fixed and ties break toward the centre and then by scan order.
 The search deepens one ply at a time under a conservative per-move clock, so a
 loaded host plays the deepest move it can finish instead of losing on time; a
@@ -57,6 +63,12 @@ SEARCH_BRANCH = (14, 10, 8, 6, 6)
 SEARCH_DEPTH = 6
 BIG_DEPTH = 5
 RADIUS = 2
+
+# Renju only.  Deciding whether a three is real asks whether the stone that would
+# lengthen it into an open four is itself legal, and that question recurses.  Each
+# level places one more stone, so a real position never comes close to this cap;
+# it only stops a pathological one from spinning.  Matches the referee.
+MAX_FORBIDDEN_DEPTH = 16
 
 # Clock.  The referee gives each side a 30 s bank for its own moves, and a single
 # move must answer within 1 s.  The bot keeps its own running total, stays a few
@@ -136,9 +148,15 @@ def span_run(x, y, colour, dx, dy):
     return lo, hi
 
 
-def five_points(c, dx, dy, colour):
-    """Is there an empty point nearby that would make exactly five through c?"""
+def fours_here(c, dx, dy):
+    """How many distinct rows of four black's stone at ``c`` completes on one line.
+
+    A row is identified by its four stones, not by the point that completes it:
+    the two ends of an open four complete the same four stones and are one four,
+    while ``X_XXX_X`` holds two different rows and is a double four on one line.
+    """
     x, y = c % SIZE, c // SIZE
+    rows = set()
     for step in range(-(WIN - 1), WIN):
         if step == 0:
             continue
@@ -148,42 +166,94 @@ def five_points(c, dx, dy, colour):
         p = py * SIZE + px
         if CELLS[p]:
             continue
-        CELLS[p] = colour
-        lo, hi = span_run(px, py, colour, dx, dy)
+        CELLS[p] = BLACK
+        lo, hi = span_run(px, py, BLACK, dx, dy)
         CELLS[p] = 0
-        if hi - lo + 1 == WIN and lo <= -step <= hi:
-            return True
-    return False
-
-
-def open_four_points(c, dx, dy, colour):
-    """Is there an empty point nearby that would make a four open at both ends?"""
-    x, y = c % SIZE, c // SIZE
-    for step in range(-(WIN - 1), WIN):
-        if step == 0:
+        # ``c`` sits ``-step`` from the probe, so a run that misses it did not
+        # create a four through this move.
+        if hi - lo + 1 != WIN or not (lo <= -step <= hi):
             continue
-        px, py = x + dx * step, y + dy * step
-        if not (0 <= px < SIZE and 0 <= py < SIZE):
-            continue
-        p = py * SIZE + px
-        if CELLS[p]:
-            continue
-        CELLS[p] = colour
-        lo, hi = span_run(px, py, colour, dx, dy)
-        e1x, e1y = px + dx * (lo - 1), py + dy * (lo - 1)
-        e2x, e2y = px + dx * (hi + 1), py + dy * (hi + 1)
-        both_open = (
-            0 <= e1x < SIZE
-            and 0 <= e1y < SIZE
-            and CELLS[e1y * SIZE + e1x] == 0
-            and 0 <= e2x < SIZE
-            and 0 <= e2y < SIZE
-            and CELLS[e2y * SIZE + e2x] == 0
+        rows.add(
+            frozenset(
+                (py + dy * k) * SIZE + px + dx * k for k in range(lo, hi + 1) if k != 0
+            )
         )
-        CELLS[p] = 0
-        if both_open and hi - lo + 1 == WIN - 1 and lo <= -step <= hi:
+    return len(rows)
+
+
+def open_four_points(c, dx, dy, memo, depth):
+    """Is there an empty point whose black stone would make a *legal* open four?
+
+    The legality filter is the part the formal rule adds: a point that would
+    itself be a double three, a double four or an overline cannot be the stone
+    that turns a three into an open four, so the three is not a three.  Asking the
+    verdict about that point is what recurses, and ``memo`` keeps the repeated
+    questions cheap.  The probe is put back in a ``finally`` so a raise cannot
+    leave a ghost stone behind.
+    """
+    x, y = c % SIZE, c // SIZE
+    for step in range(-(WIN - 1), WIN):
+        if step == 0:
+            continue
+        px, py = x + dx * step, y + dy * step
+        if not (0 <= px < SIZE and 0 <= py < SIZE):
+            continue
+        p = py * SIZE + px
+        if CELLS[p]:
+            continue
+        CELLS[p] = BLACK
+        try:
+            lo, hi = span_run(px, py, BLACK, dx, dy)
+            e1x, e1y = px + dx * (lo - 1), py + dy * (lo - 1)
+            e2x, e2y = px + dx * (hi + 1), py + dy * (hi + 1)
+            open_four = (
+                hi - lo + 1 == WIN - 1
+                and lo <= -step <= hi
+                and 0 <= e1x < SIZE
+                and 0 <= e1y < SIZE
+                and CELLS[e1y * SIZE + e1x] == 0
+                and 0 <= e2x < SIZE
+                and 0 <= e2y < SIZE
+                and CELLS[e2y * SIZE + e2x] == 0
+            )
+            legal = open_four and (
+                depth >= MAX_FORBIDDEN_DEPTH
+                or not forbidden_verdict(p, memo, depth + 1)
+            )
+        finally:
+            CELLS[p] = 0
+        if legal:
             return True
     return False
+
+
+def forbidden_verdict(c, memo, depth):
+    """Whether black's stone already at ``c`` is forbidden, memoised by position.
+
+    The key is the whole board because a probe places a stone before asking: two
+    questions about the same stones and the same point always agree.
+    """
+    key = (bytes(CELLS), c)
+    if key in memo:
+        return memo[key]
+    runs = [run_length(c, BLACK, dx, dy) for dx, dy in DIRECTIONS]
+    if WIN in runs:
+        verdict = False
+    elif max(runs) > WIN:
+        verdict = True
+    else:
+        fours = threes = 0
+        for dx, dy in DIRECTIONS:
+            rows = fours_here(c, dx, dy)
+            if rows:
+                fours += rows
+            elif open_four_points(c, dx, dy, memo, depth):
+                threes += 1
+            if fours >= 2 or threes >= 2:
+                break
+        verdict = fours >= 2 or threes >= 2
+    memo[key] = verdict
+    return verdict
 
 
 def is_forbidden_move(c):
@@ -197,18 +267,7 @@ def is_forbidden_move(c):
         return False
     CELLS[c] = BLACK
     try:
-        runs = [run_length(c, BLACK, dx, dy) for dx, dy in DIRECTIONS]
-        if WIN in runs:
-            return False
-        if max(runs) > WIN:
-            return True
-        fours = threes = 0
-        for dx, dy in DIRECTIONS:
-            if five_points(c, dx, dy, BLACK):
-                fours += 1
-            elif open_four_points(c, dx, dy, BLACK):
-                threes += 1
-        return fours >= 2 or threes >= 2
+        return forbidden_verdict(c, {}, 0)
     finally:
         CELLS[c] = 0
 
