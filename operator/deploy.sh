@@ -65,19 +65,24 @@ trap 'rm -rf "$WORK"' EXIT
 
 say() { printf '\n== %s ==\n' "$1"; }
 
-remote() { "${SSH[@]}" bash -s -- "$ROOT" "$@"; }
-
 say "预检 $HOST:$ROOT"
-remote <<'REMOTE'
+# The remote directory is resolved once, to an absolute path.  ``~`` is only
+# expanded by the shell that types it, so every later use -- ``tar -C``, the
+# backup path, ``docker compose cp`` -- has to see the real path instead.
+ROOT_ABS=$("${SSH[@]}" bash -s -- "$ROOT" <<'REMOTE' | tail -n 1
 set -euo pipefail
-cd "$1"
+cd "$1" || { echo "目录 $1 不存在" >&2; exit 1; }
 test -f docker-compose.yml || { echo "没有 docker-compose.yml，$1 不像部署目录" >&2; exit 1; }
 test -f .env || { echo "没有 .env，先按 .env.example 建一份" >&2; exit 1; }
 command -v docker >/dev/null || { echo "服务器上没有 docker" >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || { echo "服务器上没有 docker compose v2" >&2; exit 1; }
 command -v tar >/dev/null || { echo "服务器上没有 tar" >&2; exit 1; }
-echo "ok"
+pwd
 REMOTE
+)
+echo "  $HOST:$ROOT_ABS"
+
+remote() { "${SSH[@]}" bash -s -- "$ROOT_ABS" "$@"; }
 
 say "比较 md5"
 ( cd "$HERE" && find . -type f "${FIND_EXCLUDES[@]}" -exec md5sum {} + | sort -k2 ) >"$WORK/local.md5"
@@ -117,9 +122,12 @@ if ((DRY_RUN)); then
 fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-BACKUP="~/gomoku-backup-$STAMP.tgz"
+# Next to the deployment directory rather than in ``~``: --dir must not silently
+# move the backup somewhere the operator does not expect.
+BACKUP="$(dirname "$ROOT_ABS")/gomoku-backup-$STAMP.tgz"
+DB_BACKUP="$(dirname "$ROOT_ABS")/gomoku-backup-$STAMP.db"
 
-say "备份到 $BACKUP"
+say "备份代码到 $BACKUP"
 remote "$BACKUP" <<'REMOTE'
 set -euo pipefail
 cd "$1"
@@ -127,8 +135,27 @@ tar czf "$2" server docker-compose.yml .env
 ls -lh "$2" | awk '{print "  " $5, $9}'
 REMOTE
 
+say "备份数据库到 $DB_BACKUP"
+# The match log is the only source of truth and the named volume is the only
+# copy of it.  sqlite3's own backup API is used inside the container, so the copy
+# is consistent even while the API is writing.
+remote "$DB_BACKUP" <<'REMOTE'
+set -euo pipefail
+cd "$1"
+if [ -z "$(docker compose ps -q api 2>/dev/null || true)" ]; then
+  echo "  api 容器未运行，跳过（首次部署没有数据可备份）"
+  exit 0
+fi
+docker compose exec -T api python -c \
+  "import sqlite3; s=sqlite3.connect('/data/arena.db'); d=sqlite3.connect('/tmp/arena.db'); s.backup(d); d.close(); s.close()"
+docker compose cp api:/tmp/arena.db "$2" >/dev/null
+docker compose exec -T api rm -f /tmp/arena.db
+ls -lh "$2" | awk '{print "  " $5, $9}'
+REMOTE
+
 say "同步文件"
-tar czf - -C "$HERE" "${TAR_EXCLUDES[@]}" . | "${SSH[@]}" "tar xzf - -C $ROOT"
+tar czf - -C "$HERE" "${TAR_EXCLUDES[@]}" . \
+  | "${SSH[@]}" "tar xzf - -C $(printf '%q' "$ROOT_ABS")"
 echo "  已完成（$(printf '%s' "$changed" | grep -c '^  [~+]' || true) 个文件有变化）"
 
 say "确认 .env 里有快照分支"
@@ -146,15 +173,31 @@ REMOTE
 
 if ((RESTART)); then
   say "重建并重启"
+  # The container no longer runs as root, so a named volume created by an image
+  # that did still belongs to uid 0 and the new user could not open the database.
+  # The existing container is inspected for its volume and image, and a
+  # throwaway root container -- with the capabilities compose no longer grants --
+  # fixes ownership once.  A fresh deployment has no container and needs none.
   remote <<'REMOTE'
 set -euo pipefail
 cd "$1"
-docker compose up -d --build 2>&1 | tail -6
+docker compose build 2>&1 | tail -3
+container=$(docker compose ps -aq api 2>/dev/null || true)
+if [ -n "$container" ]; then
+  volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$container")
+  image=$(docker inspect -f '{{.Config.Image}}' "$container")
+  if [ -n "$volume" ] && [ -n "$image" ]; then
+    docker run --rm -u 0 -v "$volume:/data" "$image" sh -c 'chown -R 10001:10001 /data'
+    echo "  /data 归属已修正为 10001"
+  fi
+fi
+docker compose up -d 2>&1 | tail -6
 REMOTE
 fi
 
-say "自检"
-remote <<'REMOTE'
+if ((RESTART)); then
+  say "自检"
+  if ! remote <<'REMOTE'
 set -euo pipefail
 cd "$1"
 code=
@@ -170,15 +213,41 @@ if [ "${code:-}" != 200 ]; then
   exit 1
 fi
 
+# The readiness block says which write paths actually work.  A 401 for an
+# unsigned report also happens when *no* credential is configured, so it is not
+# on its own evidence that results can be accepted.  Spaces are stripped because
+# the API serialises compactly and the match below must not depend on that.
+ready=$(curl -s -m 5 http://127.0.0.1:8000/healthz | tr -d ' \n')
 rankings=$(curl -s -o /dev/null -m 5 -w '%{http_code}' 'http://127.0.0.1:8000/api/rankings?variant=main')
 unsigned=$(curl -s -o /dev/null -m 5 -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8000/api/results)
-printf '  healthz            %s\n  rankings           %s\n  未签名上报         %s（应为 401）\n' "$code" "$rankings" "$unsigned"
+printf '  healthz            %s\n  rankings           %s\n  未签名上报         %s（应为 401）\n  ready              %s\n' "$code" "$rankings" "$unsigned" "$ready"
 [ "$rankings" = 200 ] || exit 1
 [ "$unsigned" = 401 ] || exit 1
+case "$ready" in
+  *'"hmac":true'*|*'"oidc":true'*) ;;
+  *) echo "没有任何结果上报凭据可用（ARENA_HMAC_KEY / ARENA_REPOSITORY）" >&2; exit 1 ;;
+esac
+case "$ready" in
+  *'"dispatcher":true'*) ;;
+  *) echo "派发不可用（ARENA_GITHUB_TOKEN / ARENA_REPOSITORY）" >&2; exit 1 ;;
+esac
 
 docker compose ps --format "table {{.Name}}\t{{.Status}}"
 echo "  已部署 server/app.py $(md5sum server/app.py | cut -d' ' -f1)"
 REMOTE
+  then
+    say "自检失败，自动回滚"
+    remote "$BACKUP" <<'REMOTE'
+set -euo pipefail
+cd "$1"
+tar xzf "$2"
+docker compose up -d --build 2>&1 | tail -6
+echo "  已回滚到 $2"
+REMOTE
+    exit 1
+  fi
+fi
 
 say "完成"
-echo "  回滚：ssh $HOST 'cd $ROOT && tar xzf $BACKUP'"
+echo "  回滚代码：ssh $HOST 'cd $(printf '%q' "$ROOT_ABS") && tar xzf $(printf '%q' "$BACKUP")'"
+echo "  数据库备份：$HOST:$DB_BACKUP"

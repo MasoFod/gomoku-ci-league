@@ -18,9 +18,15 @@ server/db.py          SQLite schema, queries, daily quotas
 server/dispatcher.py  webhook -> workflow_dispatch policy
 server/github.py      GitHub API client, webhook signature check
 server/elo.py         rating arithmetic
+server/limits.py      in-process rate limiter
+server/models.py      request models for POST /api/results
 server/snapshot.py    rating table published to the data branch
 tests/                unit tests (no network, no Docker)
 ```
+
+The tree is deployed on its own and must never import from `arena/` or read
+anything outside this directory at run time: the container image only contains
+`server/`, and the tests run with `operator/` as the root.
 
 ## Rating snapshot
 
@@ -68,11 +74,14 @@ there:
 ```
 
 It backs up `server/`, `docker-compose.yml` and `.env` to
-`~/gomoku-backup-<stamp>.tgz`, syncs as a tar stream over ssh (the host needs no
-rsync), adds `ARENA_SNAPSHOT_BRANCH` when missing, rebuilds the container, and
-then checks `/healthz`, `/api/rankings`, and that an unsigned `/api/results`
-still answers 401.  On failure it shows the container state and logs and prints
-the rollback command.
+`<deploy-dir>/../gomoku-backup-<stamp>.tgz`, takes a consistent copy of the
+SQLite database next to it with `sqlite3`'s backup API (the volume is otherwise
+the only copy of the league's history), syncs as a tar stream over ssh (the host
+needs no rsync), adds `ARENA_SNAPSHOT_BRANCH` when missing, rebuilds the
+container, and then checks `/healthz`, `/api/rankings`, that an unsigned
+`/api/results` still answers 401, and that the `ready` block reports a working
+credential and a configured dispatcher.  A failed check rolls the code back
+automatically and rebuilds; the logs are printed either way.
 
 Host and directory default to `san-jose:~/gomoku`; override with `--host` /
 `--dir` or `ARENA_DEPLOY_HOST` / `ARENA_DEPLOY_DIR`.  `.env`,
@@ -102,18 +111,28 @@ rule in front of the service can skip its own bot and rate rules for
 `/api/results`; the bearer/HMAC checks below still decide whether a result is
 accepted.
 
-OIDC tokens are verified against GitHub's JWKS; `aud` must equal
+OIDC tokens are verified against GitHub's JWKS; `iss` must equal
+`https://token.actions.githubusercontent.com`, `aud` must equal
 `ARENA_OIDC_AUDIENCE`, `repository` must equal `ARENA_REPOSITORY`, and
-`workflow_ref` must start with `ARENA_REPOSITORY/.github/workflows/`.  The HMAC
-fallback signs `<timestamp>.<body>` with `ARENA_HMAC_KEY` using
-`X-Arena-Timestamp` and `X-Arena-Signature`, and rejects a clock skew over 300
-seconds.
+`workflow_ref` must start with `ARENA_REPOSITORY/.github/workflows/` and name one
+of `ARENA_WORKFLOW_FILES`.  The HMAC fallback signs `<timestamp>.<body>` with
+`ARENA_HMAC_KEY` using `X-Arena-Timestamp` and `X-Arena-Signature`, and rejects a
+clock skew over 300 seconds.  The signature covers the whole body, so a captured
+request can only be replayed verbatim, which the `match_key` primary key already
+answers with 409.
+
+`POST /api/results` validates the body with the models in `server/models.py`
+before it reaches the database: a wrong type is a 422, and a match whose two
+sides are the same login is refused.  Every request is rate-limited per client
+(30 writes and 300 reads per minute) and HTML pages carry a
+`default-src 'none'` content security policy.
 
 ## Endpoints
 
 | Method | Path | Auth |
 | --- | --- | --- |
 | GET | `/healthz` | none |
+| GET | `/readyz` | none |
 | GET | `/api/docs` | none |
 | GET | `/api/openapi.json` | none |
 | POST | `/api/results` | OIDC or HMAC |
@@ -141,6 +160,7 @@ the OpenAPI document served at `/api/docs`.
 | `ARENA_REPO_REF` | `main` | ref passed to `workflow_dispatch` |
 | `ARENA_WORKFLOW_FILE` | `arena.yml` | match workflow |
 | `ARENA_WORKFLOW_PREFIX` | `<repo>/.github/workflows/` | OIDC `workflow_ref` prefix |
+| `ARENA_WORKFLOW_FILES` | `arena.yml,publish.yml` | workflows whose token may report a result |
 | `ARENA_GITHUB_TOKEN` | empty | fine-grained PAT: actions:write, pull_requests:read, contents:write |
 | `ARENA_SNAPSHOT_BRANCH` | `data` | branch the rating snapshot is published to |
 | `ARENA_WEBHOOK_SECRET` | empty | webhook signature key |

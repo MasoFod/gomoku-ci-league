@@ -73,6 +73,10 @@ CREATE TABLE IF NOT EXISTS matches (
 CREATE INDEX IF NOT EXISTS idx_matches_challenger_day
     ON matches (challenger, kind, scored, recorded_at);
 
+-- Both the leaderboard page and /api/matches sort by this column.
+CREATE INDEX IF NOT EXISTS idx_matches_recorded_at
+    ON matches (recorded_at);
+
 CREATE TABLE IF NOT EXISTS rating_changes (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     match_key    TEXT NOT NULL REFERENCES matches (match_key),
@@ -108,10 +112,18 @@ def _now() -> str:
 
 
 def challenger_score(game: dict, challenger: str) -> float:
-    """Convert one recorded game into the challenger's score."""
+    """Convert one recorded game into the challenger's score.
+
+    ``winner`` is a side (``black``/``white``), so it is mapped back to a login
+    through the game's own colours.  A row written by an older or hand-edited
+    client may hold something else; it is scored as a loss rather than raising,
+    because one bad row used to break every player page.
+    """
     winner = game.get("winner")
     if winner is None:
         return 0.5
+    if not isinstance(winner, str) or winner not in ("black", "white"):
+        return 0.0
     side = game.get(winner)
     return 1.0 if side == challenger else 0.0
 
@@ -128,9 +140,18 @@ class Database:
         conn = getattr(self._local, "conn", None)
         if conn is None:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
+            # isolation_level=None turns off the implicit transaction the driver
+            # would otherwise open before the first write.  Every multi-statement
+            # write here starts its own explicit transaction, so the lock is taken
+            # when it is asked for rather than halfway through a decision.
+            conn = sqlite3.connect(
+                self.path, check_same_thread=False, timeout=10, isolation_level=None
+            )
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
+            # The match log is the only source of truth; WAL's default NORMAL
+            # can drop the last commits on a power loss.
+            conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA foreign_keys=ON")
             self._local.conn = conn
         with self._init_lock:
@@ -276,8 +297,19 @@ class Database:
         matches = []
         for row in conn.execute(sql, params):
             match = dict(row)
-            games = json.loads(match.pop("games_json") or "[]")
-            points = [challenger_score(game, match["challenger"]) for game in games]
+            try:
+                games = json.loads(match.pop("games_json") or "[]")
+            except ValueError:
+                # One malformed row must not turn a player page into a permanent
+                # 500; the match is still shown, just without a per-game score.
+                games = []
+            if not isinstance(games, list):
+                games = []
+            points = [
+                challenger_score(game, match["challenger"])
+                for game in games
+                if isinstance(game, dict)
+            ]
             if match["challenger"] != login:
                 points = [1.0 - point for point in points]
             match["games"] = len(points)
@@ -346,15 +378,6 @@ class Database:
         ).fetchone()
         return int(row[0])
 
-    def has_scored_pr(self, challenger: str, pr_number: int) -> bool:
-        """True when this pull request already produced a settled result."""
-        row = self.connect().execute(
-            "SELECT 1 FROM matches WHERE challenger = ? AND kind = 'daily'"
-            " AND pr_number = ? AND scored = 1 LIMIT 1",
-            (challenger, pr_number),
-        ).fetchone()
-        return row is not None
-
     def recent_dispatches(self, limit: int = 20) -> list[dict]:
         rows = self.connect().execute(
             "SELECT delivery_id, pr_number, head_sha, action, status, reason,"
@@ -380,61 +403,90 @@ class Database:
         now = _now()
 
         conn = self.connect()
-        with conn:
-            existing = conn.execute(
-                "SELECT scored FROM matches WHERE match_key = ?", (key,)
-            ).fetchone()
-            if existing is not None and existing["scored"]:
-                raise DuplicateMatch(key)
-
-            scored, reason = self._admission(conn, payload, status, games)
-
-            if existing is not None and not scored:
-                # A previous attempt at this key never settled -- for example the
-                # sandbox failed to start.  Only a result that can score may
-                # replace it, so a repeat failure stays idempotent.
-                raise DuplicateMatch(key)
-
-            row = (
-                payload.get("kind", "daily"),
-                variant,
-                payload.get("pr_number"),
-                challenger,
-                payload["opponent"],
-                float(payload.get("score", 0.0)),
-                json.dumps(games, ensure_ascii=False),
-                payload.get("commit"),
-                status,
-                reason,
-                int(scored),
-                payload.get("created_at"),
-                now,
+        # IMMEDIATE takes the write lock before the first read.  The duplicate
+        # check, the daily quota and the insert are one decision, and a deferred
+        # transaction lets two concurrent submitters both read "nothing here"
+        # before either of them writes -- which produced a 500 from the primary
+        # key or a quota bypass, depending on which one lost.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            summary = self._record_locked(
+                conn, payload, key, challenger, variant, status, games, now
             )
-            if existing is None:
-                # The match row goes in first: rating_changes references it.
-                conn.execute(
-                    "INSERT INTO matches (match_key, kind, variant, pr_number,"
-                    " challenger, opponent, score, games_json, commit_sha, status,"
-                    " reason, scored, created_at, recorded_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (key, *row),
-                )
-            else:
-                # Retry of an unsettled match: keep its key, replace the outcome.
-                conn.execute(
-                    "UPDATE matches SET kind = ?, variant = ?, pr_number = ?,"
-                    " challenger = ?, opponent = ?, score = ?, games_json = ?,"
-                    " commit_sha = ?, status = ?, reason = ?, scored = ?,"
-                    " created_at = ?, recorded_at = ? WHERE match_key = ?",
-                    (*row, key),
-                )
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            raise DuplicateMatch(key) from exc
+        except BaseException:
+            conn.rollback()
+            raise
+        conn.commit()
+        return summary
 
-            ratings_before: dict[str, float] = {}
-            ratings_after: dict[str, float] = {}
-            if scored:
-                ratings_before, ratings_after = self._apply_elo(
-                    conn, key, variant, challenger, payload["opponent"], games, now
-                )
+    def _record_locked(
+        self,
+        conn: sqlite3.Connection,
+        payload: dict,
+        key: str,
+        challenger: str,
+        variant: str,
+        status: str,
+        games: list,
+        now: str,
+    ) -> dict:
+        existing = conn.execute(
+            "SELECT scored FROM matches WHERE match_key = ?", (key,)
+        ).fetchone()
+        if existing is not None and existing["scored"]:
+            raise DuplicateMatch(key)
+
+        scored, reason = self._admission(conn, payload, status, games)
+
+        if existing is not None and not scored:
+            # A previous attempt at this key never settled -- for example the
+            # sandbox failed to start.  Only a result that can score may
+            # replace it, so a repeat failure stays idempotent.
+            raise DuplicateMatch(key)
+
+        row = (
+            payload.get("kind", "daily"),
+            variant,
+            payload.get("pr_number"),
+            challenger,
+            payload["opponent"],
+            float(payload.get("score", 0.0)),
+            json.dumps(games, ensure_ascii=False),
+            payload.get("commit"),
+            status,
+            reason,
+            int(scored),
+            payload.get("created_at"),
+            now,
+        )
+        if existing is None:
+            # The match row goes in first: rating_changes references it.
+            conn.execute(
+                "INSERT INTO matches (match_key, kind, variant, pr_number,"
+                " challenger, opponent, score, games_json, commit_sha, status,"
+                " reason, scored, created_at, recorded_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (key, *row),
+            )
+        else:
+            # Retry of an unsettled match: keep its key, replace the outcome.
+            conn.execute(
+                "UPDATE matches SET kind = ?, variant = ?, pr_number = ?,"
+                " challenger = ?, opponent = ?, score = ?, games_json = ?,"
+                " commit_sha = ?, status = ?, reason = ?, scored = ?,"
+                " created_at = ?, recorded_at = ? WHERE match_key = ?",
+                (*row, key),
+            )
+
+        ratings_before: dict[str, float] = {}
+        ratings_after: dict[str, float] = {}
+        if scored:
+            ratings_before, ratings_after = self._apply_elo(
+                conn, key, variant, challenger, payload["opponent"], games, now
+            )
 
         return {
             "accepted": True,
@@ -500,7 +552,7 @@ class Database:
         draws = sum(1 for s in scores if s == 0.5)
         losses = sum(1 for s in scores if s == 0.0)
 
-        for login, rating, w, d, l in (
+        for login, rating, won, drawn, lost in (
             (challenger, after_a, wins, draws, losses),
             (opponent, after_b, losses, draws, wins),
         ):
@@ -508,7 +560,7 @@ class Database:
                 "UPDATE players SET rating = ?, games = games + ?, wins = wins + ?,"
                 " draws = draws + ?, losses = losses + ?, last_played = ?"
                 " WHERE login = ? AND variant = ?",
-                (rating, len(scores), w, d, l, now, login, variant),
+                (rating, len(scores), won, drawn, lost, now, login, variant),
             )
 
         # Per-game deltas are reproducible from the stored match log; only the

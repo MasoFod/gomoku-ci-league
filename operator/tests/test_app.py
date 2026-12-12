@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from server.app import MAX_BODY_BYTES, create_app
+from server.limits import RateLimiter
 
 SECRET = "test-secret"
 
@@ -106,6 +107,54 @@ class AppTests(unittest.TestCase):
         body = json.dumps({"match_key": "m9"}).encode()
         response = self.client.post("/api/results", content=body, headers=signed_headers(body))
         self.assertEqual(response.status_code, 422)
+
+    def test_a_body_that_is_not_an_object_is_a_422_not_a_500(self):
+        for document in ([1, 2], "text", 7):
+            body = json.dumps(document).encode()
+            with self.subTest(document=document):
+                response = self.client.post(
+                    "/api/results", content=body, headers=signed_headers(body)
+                )
+                self.assertEqual(response.status_code, 422)
+
+    def test_a_malformed_game_is_a_422(self):
+        cases = [
+            {"score": "abc"},
+            {"games": ["nope"]},
+            {"games": [{"black": "alice", "white": "bob", "winner": "alice"}]},
+        ]
+        for index, override in enumerate(cases):
+            body = json.dumps({**result_payload(f"bad{index}"), **override}).encode()
+            with self.subTest(override=override):
+                response = self.client.post(
+                    "/api/results", content=body, headers=signed_headers(body)
+                )
+                self.assertEqual(response.status_code, 422)
+
+    def test_a_self_match_is_refused(self):
+        body = json.dumps({**result_payload("self"), "opponent": "alice"}).encode()
+        response = self.client.post("/api/results", content=body, headers=signed_headers(body))
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.client.get("/api/rankings").json()["players"], [])
+
+    def test_healthz_reports_which_write_paths_work(self):
+        ready = self.client.get("/healthz").json()["ready"]
+        self.assertIs(ready["hmac"], True)
+        self.assertIs(ready["oidc"], False)
+        self.assertIs(ready["dispatcher"], False)
+        self.assertEqual(self.client.get("/readyz").json(), {"ok": True})
+
+    def test_pages_carry_the_security_headers(self):
+        response = self.client.get("/")
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+        self.assertEqual(response.headers["x-frame-options"], "DENY")
+        self.assertIn("default-src 'none'", response.headers["content-security-policy"])
+
+    def test_the_swagger_page_is_not_held_to_the_page_policy(self):
+        # Swagger UI is a third-party bundle and would be blank under it.
+        response = self.client.get("/api/docs")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("content-security-policy", response.headers)
 
     def test_oversized_body_is_rejected_before_it_is_buffered(self):
         body = b"x" * (MAX_BODY_BYTES + 1)
@@ -255,6 +304,75 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.headers["location"], "/player/alice")
         empty = self.client.get("/player", follow_redirects=False)
         self.assertEqual(empty.headers["location"], "/")
+
+
+class RateLimitTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.client = TestClient(
+            create_app(
+                db_path=str(Path(self._tmp.name) / "limited.db"),
+                hmac_secret=SECRET,
+                limiter=RateLimiter(write_limit=1, read_limit=100),
+            )
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_a_second_write_in_the_window_is_refused(self):
+        body = json.dumps(result_payload("r1")).encode()
+        first = self.client.post("/api/results", content=body, headers=signed_headers(body))
+        self.assertEqual(first.status_code, 200)
+        second = self.client.post(
+            "/api/results", content=json.dumps(result_payload("r2")), headers=signed_headers(body)
+        )
+        self.assertEqual(second.status_code, 429)
+        self.assertIn("retry-after", second.headers)
+
+    def test_reads_have_their_own_budget(self):
+        self.assertEqual(self.client.get("/api/rankings").status_code, 200)
+
+
+class WebhookRepositoryTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.app = create_app(
+            db_path=str(Path(self._tmp.name) / "hook.db"),
+            webhook_secret=SECRET,
+            repository="owner/league",
+        )
+        self.client = TestClient(self.app)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def post(self, payload, event="pull_request"):
+        body = json.dumps(payload).encode()
+        timestamp = str(int(time.time()))
+        signature = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+        return self.client.post(
+            "/api/webhook/github",
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": event,
+                "X-Hub-Signature-256": f"sha256={signature}",
+                "X-GitHub-Delivery": f"d-{timestamp}",
+            },
+        )
+
+    def test_a_delivery_for_another_repository_is_refused(self):
+        response = self.post({"repository": {"full_name": "someone/else"}})
+        self.assertEqual(response.status_code, 403)
+
+    def test_a_delivery_for_this_repository_is_accepted(self):
+        response = self.post({"repository": {"full_name": "owner/league"}})
+        self.assertEqual(response.status_code, 503, "no GitHub token is configured")
+
+    def test_a_ping_is_answered(self):
+        response = self.post({"zen": "hi"}, event="ping")
+        self.assertEqual(response.json(), {"ok": True, "pong": True})
 
 
 if __name__ == "__main__":

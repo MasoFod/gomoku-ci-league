@@ -1,5 +1,7 @@
 """HTTP surface for the league.
 
+    GET  /healthz              liveness plus which write paths are configured
+    GET  /readyz               readiness, including a database round trip
     POST /api/webhook/github   GitHub pull_request events (signature required)
     POST /api/dispatch/{n}     force one match, admin token required
     POST /api/results          append one match result (OIDC or HMAC required)
@@ -17,20 +19,37 @@ from __future__ import annotations
 import html
 import hmac
 import json
+import logging
 import os
 import uuid
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
-from server.auth import AuthError, GitHubOIDC, authenticate
+from server.auth import DEFAULT_WORKFLOW_FILES, AuthError, GitHubOIDC, authenticate
 from server.db import DEFAULT_VARIANT, VARIANTS, Database, DuplicateMatch
 from server.dispatcher import Dispatcher
 from server.github import GitHubClient, GitHubError, verify_delivery
+from server.limits import RateLimiter
+from server.models import ResultPayload
 from server.snapshot import SNAPSHOT_BRANCH, publish_safely
 
-REQUIRED_FIELDS = ("match_key", "challenger", "opponent", "status")
+logger = logging.getLogger("arena")
+
+# Methods that never change state, and so are counted against the read budget.
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Applied to every HTML page the app renders.  The pages carry no scripts at all,
+# so the policy can forbid them outright; the inline <style> block is the only
+# thing that needs an exemption.  ``/api/docs`` is excluded: Swagger UI is a
+# third-party bundle and would need a much looser policy of its own.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+    "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
 
 # Shown as the tab labels on the leaderboard page.  Ratings are per variant, so
 # the page would be meaningless without saying which board is on screen.
@@ -190,10 +209,34 @@ def create_app(
     admin_token: str | None = None,
     default_branch: str = "main",
     snapshot_branch: str = SNAPSHOT_BRANCH,
+    repository: str | None = None,
+    limiter: RateLimiter | None = None,
 ) -> FastAPI:
     database = Database(db_path or os.environ.get("ARENA_DB", "arena.db"))
     dispatcher = Dispatcher(github, database, default_branch) if github else None
+    limiter = limiter or RateLimiter()
     app = FastAPI(title="Gomoku CI League", docs_url="/api/docs", openapi_url="/api/openapi.json")
+
+    @app.middleware("http")
+    async def harden(request: Request, call_next):
+        """Rate-limit every request and attach the response headers pages lack."""
+        client = request.headers.get("cf-connecting-ip") or (
+            request.client.host if request.client else "unknown"
+        )
+        if not limiter.allow(client, request.method not in SAFE_METHODS):
+            return JSONResponse(
+                {"detail": "too many requests"},
+                status_code=429,
+                headers={"Retry-After": str(int(limiter.window_s))},
+            )
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        if not request.url.path.startswith("/api/docs"):
+            response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        return response
 
     def require_admin(request: Request) -> None:
         supplied = request.headers.get("x-arena-admin", "")
@@ -211,31 +254,69 @@ def create_app(
 
     @app.get("/healthz")
     def healthz() -> dict:
+        """Liveness plus the configuration the write paths depend on.
+
+        The status code stays 200 so a container that serves pages but cannot
+        accept a result is not restarted in a loop; the ``ready`` block is what
+        ``deploy.sh`` inspects, because a missing environment variable used to be
+        invisible until the first pull request failed.
+        """
+        return {
+            "ok": True,
+            "ready": {
+                "oidc": oidc is not None,
+                "hmac": bool(hmac_secret),
+                "webhook": bool(webhook_secret),
+                "dispatcher": dispatcher is not None,
+                "admin": bool(admin_token),
+                "snapshot": github is not None,
+            },
+        }
+
+    @app.get("/readyz")
+    def readyz() -> dict:
+        """Readiness: the process can reach the database it serves from."""
+        database.connect().execute("SELECT 1").fetchone()
         return {"ok": True}
 
     @app.post("/api/results")
     async def submit(request: Request, background: BackgroundTasks) -> dict:
         body = await read_body_capped(request)
         try:
-            scheme = authenticate(dict(request.headers), body, oidc, hmac_secret)
+            # Authentication is a synchronous JWKS fetch on a cold cache, and the
+            # endpoint is async: running it inline would park the whole event
+            # loop for as long as the key server takes to answer.
+            scheme = await run_in_threadpool(
+                authenticate, dict(request.headers), body, oidc, hmac_secret
+            )
         except AuthError as exc:
-            raise HTTPException(status_code=401, detail=str(exc)) from exc
+            # The reason is for the server log, not for the caller: it tells a
+            # prober which half of the credential was wrong.
+            logger.warning("result rejected: %s", exc)
+            raise HTTPException(status_code=401, detail="invalid credentials") from exc
 
         try:
-            payload = json.loads(body)
+            document = json.loads(body)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail="invalid json") from exc
 
-        missing = [field for field in REQUIRED_FIELDS if not payload.get(field)]
-        if missing:
-            raise HTTPException(status_code=422, detail=f"missing fields: {', '.join(missing)}")
+        try:
+            model = ResultPayload.model_validate(document)
+        except ValidationError as exc:
+            detail = "; ".join(
+                f"{'.'.join(str(part) for part in error['loc']) or 'body'}: {error['msg']}"
+                for error in exc.errors()[:5]
+            )
+            raise HTTPException(status_code=422, detail=detail) from exc
+        payload = model.model_dump()
 
         # An unknown board would silently create a rating pool nobody can look
         # at, so a typo is refused while the match is still unsaved.
-        known_variant(payload.get("variant", DEFAULT_VARIANT))
+        known_variant(payload["variant"])
 
         try:
-            summary = database.record(payload)
+            # SQLite writes are blocking; the same thread-pool rule as above.
+            summary = await run_in_threadpool(database.record, payload)
         except DuplicateMatch as exc:
             raise HTTPException(status_code=409, detail="duplicate match") from exc
 
@@ -306,15 +387,28 @@ def create_app(
             return {"ok": True, "pong": True}
         if event != "pull_request":
             return {"ok": True, "ignored": event}
-        if dispatcher is None:
-            raise HTTPException(
-                status_code=503, detail="ARENA_GITHUB_TOKEN is not configured"
-            )
 
         try:
             payload = json.loads(body)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail="invalid json") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="invalid json")
+
+        # The signature proves the delivery came from GitHub, not that it came
+        # from *this* repository: the same secret pasted into another repo would
+        # otherwise drive this one's dispatcher.  Checked before the dispatcher
+        # availability so a misdirected delivery is refused for the right reason.
+        if repository:
+            delivered = (payload.get("repository") or {}).get("full_name")
+            if delivered and delivered != repository:
+                logger.warning("webhook for %s ignored", delivered)
+                raise HTTPException(status_code=403, detail="wrong repository")
+
+        if dispatcher is None:
+            raise HTTPException(
+                status_code=503, detail="ARENA_GITHUB_TOKEN is not configured"
+            )
 
         # Answer immediately; the dispatch happens after the response is sent so
         # a slow GitHub API call cannot make the webhook time out.
@@ -812,13 +906,18 @@ def build_from_env() -> FastAPI:
     """
     audience = os.environ.get("ARENA_OIDC_AUDIENCE", "gomoku-league")
     repository = os.environ.get("ARENA_REPOSITORY", "")
+    workflow_files = tuple(
+        name.strip()
+        for name in os.environ.get("ARENA_WORKFLOW_FILES", ",".join(DEFAULT_WORKFLOW_FILES)).split(",")
+        if name.strip()
+    )
     oidc = None
     if repository:
         workflow_prefix = os.environ.get(
             "ARENA_WORKFLOW_PREFIX",
             f"{repository}/.github/workflows/",
         )
-        oidc = GitHubOIDC(audience, repository, workflow_prefix)
+        oidc = GitHubOIDC(audience, repository, workflow_prefix, workflow_files)
 
     ref = os.environ.get("ARENA_REPO_REF", "main")
     token = os.environ.get("ARENA_GITHUB_TOKEN", "")
@@ -831,6 +930,18 @@ def build_from_env() -> FastAPI:
             ref=ref,
         )
 
+    # A missing variable used to disable a write path silently, with /healthz
+    # still reporting success.  Say it once, at start-up, where the log is read.
+    for name, value in (
+        ("ARENA_REPOSITORY", repository),
+        ("ARENA_GITHUB_TOKEN", token),
+        ("ARENA_WEBHOOK_SECRET", os.environ.get("ARENA_WEBHOOK_SECRET", "")),
+        ("ARENA_ADMIN_TOKEN", os.environ.get("ARENA_ADMIN_TOKEN", "")),
+        ("ARENA_HMAC_KEY", os.environ.get("ARENA_HMAC_KEY", "")),
+    ):
+        if not value:
+            logger.warning("%s is not set; the feature it guards is disabled", name)
+
     return create_app(
         db_path=os.environ.get("ARENA_DB", "arena.db"),
         oidc=oidc,
@@ -840,4 +951,5 @@ def build_from_env() -> FastAPI:
         admin_token=os.environ.get("ARENA_ADMIN_TOKEN"),
         default_branch=ref,
         snapshot_branch=os.environ.get("ARENA_SNAPSHOT_BRANCH", SNAPSHOT_BRANCH),
+        repository=repository or None,
     )

@@ -8,8 +8,10 @@ Rules:
 * only pull requests targeting the default branch
 * drafts wait until they are marked ready for review
 * ``opened`` / ``reopened`` / ``ready_for_review`` start a match
-* ``synchronize`` starts a match only if this pull request has not already
-  produced a settled result, so "push until the draw is kind" costs nothing
+* ``synchronize`` starts a match too: the opponent is seeded by the pull request
+  number, so a push cannot reroll the draw, and a submission that scored on one
+  board while being rejected on another has to stay fixable.  A board that
+  already settled is answered by the server with ``duplicate_pr``
 * a GitHub delivery id is honoured once, which makes redelivery harmless
 * one commit is sent to the workflow at most ``MAX_DISPATCHES_PER_HEAD`` times,
   so closing and reopening a pull request cannot start match jobs forever
@@ -22,6 +24,7 @@ about a pull request that is reopened in a loop and never scores at all.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 from server.db import (
@@ -60,8 +63,18 @@ class Dispatcher:
         self.client = client
         self.db = db
         self.default_branch = default_branch
+        # The quota checks below read counters and then start a job.  Two
+        # deliveries handled at once (a webhook and a manual dispatch, or a
+        # redelivery racing the first attempt) would both see room and both
+        # spend it, so the whole decision is serialised.  Dispatches are rare
+        # enough that holding the lock across the API call costs nothing.
+        self._lock = threading.Lock()
 
     def handle(self, payload: dict, delivery_id: str, action: str) -> Outcome:
+        with self._lock:
+            return self._handle(payload, delivery_id, action)
+
+    def _handle(self, payload: dict, delivery_id: str, action: str) -> Outcome:
         pr = payload.get("pull_request") or {}
         number = pr.get("number") or payload.get("number")
         head = (pr.get("head") or {}).get("sha")
@@ -87,8 +100,13 @@ class Dispatcher:
         if self.db.delivery_seen(delivery_id):
             return skip("delivery already handled")
 
-        if action == "synchronize" and self.db.has_scored_pr(author, number):
-            return skip("this pull request already scored")
+        # A push is always played, even on a pull request that already scored on
+        # another board.  Skipping it used to look like a saving, but the draw is
+        # seeded by the pull request number, so a push cannot change the opponent
+        # anyway -- while a submission whose 15x15 entry scored and whose renju
+        # entry was rejected could never be replayed.  Replaying an already
+        # scored board is answered by the server with "duplicate_pr" and moves no
+        # rating, and the quotas below bound what a push can cost.
 
         # Compute quotas.  A commit may be played twice (a replay is legitimate
         # when the sandbox never came up) but never a third time, and no author

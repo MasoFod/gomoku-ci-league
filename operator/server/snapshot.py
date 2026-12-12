@@ -21,7 +21,7 @@ import sys
 from datetime import datetime, timezone
 
 from server.db import VARIANTS, Database
-from server.github import GitHubClient, GitHubError
+from server.github import GitHubClient
 
 SNAPSHOT_PATH = "ratings.json"
 # A branch of its own: writing to the default branch would trigger workflows and
@@ -80,8 +80,12 @@ def publish_safely(
     Runs as a background task *after* the result has been answered: a result the
     league has already scored must not be turned into a 500 by a snapshot that
     could not be pushed, and the next match will publish again anyway.
+
+    Every failure is caught, not just :class:`GitHubError`: the database read and
+    the JSON decode can raise too, and an exception escaping a background task
+    is logged by the server after the response has already been sent.
     """
     try:
         publish(database, client, branch, path)
-    except GitHubError as exc:
+    except Exception as exc:  # noqa: BLE001 - a background task must never raise
         print(f"ratings snapshot was not published: {exc}", file=sys.stderr)

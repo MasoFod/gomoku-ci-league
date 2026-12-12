@@ -21,7 +21,15 @@ from jwt import PyJWKClient, PyJWTError
 import jwt
 
 GITHUB_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks"
+GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
 HMAC_MAX_SKEW_S = 300
+# The workflows allowed to report a result.  A repository-wide prefix would also
+# accept a token minted for any workflow added later, including one with more
+# privileges than the league expects.
+DEFAULT_WORKFLOW_FILES = ("arena.yml", "publish.yml")
+# The JWKS fetch is a synchronous HTTP call; without a ceiling a request bearing
+# an unknown ``kid`` could park a worker for the library's 30-second default.
+JWKS_TIMEOUT_S = 10
 
 
 class AuthError(Exception):
@@ -34,12 +42,14 @@ class GitHubOIDC:
         audience: str,
         repository: str,
         workflow_prefix: str,
+        workflow_files: tuple[str, ...] = DEFAULT_WORKFLOW_FILES,
         jwks_url: str = GITHUB_JWKS_URL,
     ) -> None:
         self.audience = audience
         self.repository = repository
         self.workflow_prefix = workflow_prefix
-        self._keys = PyJWKClient(jwks_url)
+        self.workflow_files = tuple(workflow_files)
+        self._keys = PyJWKClient(jwks_url, timeout=JWKS_TIMEOUT_S)
 
     def verify(self, token: str) -> dict:
         try:
@@ -49,15 +59,24 @@ class GitHubOIDC:
                 signing_key.key,
                 algorithms=["RS256"],
                 audience=self.audience,
-                options={"require": ["exp", "iat", "aud"]},
+                # Pinning the issuer is what ties the signing key to GitHub: the
+                # JWKS URL alone is configuration, not proof.
+                issuer=GITHUB_ISSUER,
+                options={"require": ["exp", "iat", "aud", "iss"]},
             )
         except PyJWTError as exc:
             raise AuthError(f"oidc token rejected: {exc}") from exc
 
         if claims.get("repository") != self.repository:
             raise AuthError("oidc token is for a different repository")
-        workflow_ref = claims.get("workflow_ref", "")
+        workflow_ref = str(claims.get("workflow_ref", ""))
         if not workflow_ref.startswith(self.workflow_prefix):
+            raise AuthError("oidc token is for a different workflow")
+        # ``workflow_ref`` looks like
+        # ``owner/repo/.github/workflows/arena.yml@refs/heads/main``; the ref
+        # suffix has to go before the file name can be compared.
+        workflow_file = workflow_ref.split("@", 1)[0].rsplit("/", 1)[-1]
+        if workflow_file not in self.workflow_files:
             raise AuthError("oidc token is for a different workflow")
         return claims
 

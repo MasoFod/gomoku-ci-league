@@ -1,0 +1,18 @@
+# Keep the build context to what the image actually needs.  .env in particular
+# lives next to this file on the server (deploy.sh deliberately never syncs or
+# deletes it) and must not be shipped to the Docker daemon.
+.env
+.env.*
+.venv
+.pytest_cache
+__pycache__
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.tgz
+tests
+deploy.sh
+README.md
+docker-compose.yml

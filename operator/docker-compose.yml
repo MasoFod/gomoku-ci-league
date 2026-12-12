@@ -4,17 +4,21 @@ services:
     image: gomoku-league-api
     environment:
       ARENA_DB: /data/arena.db
-      ARENA_OIDC_AUDIENCE: gomoku-league
+      ARENA_OIDC_AUDIENCE: ${ARENA_OIDC_AUDIENCE:-gomoku-league}
       ARENA_REPOSITORY: ${ARENA_REPOSITORY:-}
       ARENA_REPO_REF: ${ARENA_REPO_REF:-main}
       ARENA_WORKFLOW_FILE: ${ARENA_WORKFLOW_FILE:-arena.yml}
+      # Which workflows may mint a result token.  Narrower than the default
+      # prefix, so a workflow added later does not inherit the ability to score.
+      ARENA_WORKFLOW_FILES: ${ARENA_WORKFLOW_FILES:-arena.yml,publish.yml}
       # Fine-grained PAT with actions:write, pull_requests:read and the
       # contents:write the rating snapshot needs.
       ARENA_GITHUB_TOKEN: ${ARENA_GITHUB_TOKEN:-}
       # Branch the rating table is pushed to.  The match workflow reads the
       # snapshot from there instead of calling /api/rankings through the CDN.
       ARENA_SNAPSHOT_BRANCH: ${ARENA_SNAPSHOT_BRANCH:-data}
-      # Signs GitHub pull_request deliveries; also the token for /api/dispatch.
+      # Signs GitHub pull_request deliveries.  Not the admin token: the
+      # dispatch and tournament endpoints use ARENA_ADMIN_TOKEN below.
       ARENA_WEBHOOK_SECRET: ${ARENA_WEBHOOK_SECRET:-}
       ARENA_ADMIN_TOKEN: ${ARENA_ADMIN_TOKEN:-}
       # No default on purpose: an unset key means the endpoint stays closed
@@ -27,9 +31,25 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - arena-data:/data
-    # Ceiling for the API itself: it holds the ratings and the dispatch log but
-    # never runs untrusted code, so this is a safety net, not a sandbox.
+    # The API holds the ratings and the dispatch log but never runs untrusted
+    # code, so these are a safety net rather than a sandbox.
     mem_limit: 512m
+    cpus: 1
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    # Without a ceiling the json-file driver grows until the disk fills, and a
+    # full disk means SQLite can no longer write the league's history.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     healthcheck:
       test:
         - CMD
@@ -50,6 +70,9 @@ services:
   # buys nothing) or when a local reverse proxy terminates TLS instead.  Either
   # way the API itself is only published on loopback.
   cloudflared:
+    # The one floating tag left in this file: cloudflared publishes no digest
+    # that can be verified offline.  `docker compose pull` before a deploy picks
+    # up the current release; everything else here is pinned by the image build.
     image: cloudflare/cloudflared:latest
     profiles: ["tunnel"]
     command: tunnel --no-autoupdate run
@@ -58,6 +81,15 @@ services:
       # environment rather than in the command line so it stays out of
       # `docker inspect` / `ps`.
       TUNNEL_TOKEN: ${ARENA_TUNNEL_TOKEN:-}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       api:
         condition: service_healthy

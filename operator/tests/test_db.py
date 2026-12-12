@@ -234,6 +234,51 @@ class DatabaseTests(unittest.TestCase):
         )
         self.assertEqual(self.db.player_boards("nobody"), [])
 
+    def test_concurrent_submissions_of_one_key_do_not_raise(self):
+        # The duplicate check and the insert used to be a deferred transaction,
+        # so two submitters could both read "nothing here" and the loser got a
+        # 500 from the primary key instead of a 409.
+        import threading
+
+        unexpected = []
+        scored = []
+
+        def submit():
+            try:
+                summary = self.db.record(make_payload())
+                scored.append(summary)
+            except DuplicateMatch:
+                pass
+            except Exception as exc:  # noqa: BLE001 - the test asserts on it
+                unexpected.append(exc)
+
+        threads = [threading.Thread(target=submit) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(unexpected, [])
+        self.assertEqual(len(scored), 1, "exactly one submitter may win")
+        rows = self.db.connect().execute(
+            "SELECT COUNT(*) FROM matches WHERE match_key = 'm1'"
+        ).fetchone()[0]
+        self.assertEqual(rows, 1)
+
+    def test_a_malformed_game_row_does_not_break_the_player_page(self):
+        self.db.record(make_payload())
+        self.db.connect().execute(
+            "UPDATE matches SET games_json = 'not json' WHERE match_key = 'm1'"
+        )
+        matches = self.db.player_matches("alice")
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["games"], 0)
+
+    def test_a_winner_that_is_not_a_side_scores_as_a_loss(self):
+        self.assertEqual(challenger_score({"winner": ["x"]}, "alice"), 0.0)
+        self.assertEqual(challenger_score({"winner": "alice"}, "alice"), 0.0)
+        self.assertEqual(challenger_score({}, "alice"), 0.5)
+
     def test_player_matches_are_scored_from_the_named_side(self):
         # make_payload sweeps both games for the challenger, so the two players
         # must read opposite scores: the stored score belongs to alice alone.

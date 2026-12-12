@@ -79,7 +79,10 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(outcome.status, "skipped")
         self.assertEqual(client.calls, [7])
 
-    def test_synchronize_after_a_scored_result_is_skipped(self):
+    def test_a_push_after_a_scored_board_is_still_played(self):
+        # A pull request can score on one board and be rejected on another.  The
+        # fix has to be playable, so a push is never skipped just because some
+        # board already settled; the server answers the replay with duplicate_pr.
         self.db.record(
             {
                 "match_key": "k1",
@@ -95,10 +98,11 @@ class DispatcherTests(unittest.TestCase):
             }
         )
         dispatcher, client = self.make()
-        outcome = dispatcher.handle(payload(action="synchronize"), "d-5", "synchronize")
-        self.assertEqual(outcome.status, "skipped")
-        self.assertIn("already scored", outcome.reason)
-        self.assertEqual(client.calls, [])
+        outcome = dispatcher.handle(
+            payload(action="synchronize", head="sha2"), "d-5", "synchronize"
+        )
+        self.assertEqual(outcome.status, "dispatched")
+        self.assertEqual(client.calls, [7])
 
     def test_a_commit_is_dispatched_at_most_twice(self):
         # Reopening the same pull request used to start a match job every time.

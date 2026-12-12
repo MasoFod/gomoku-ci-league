@@ -165,4 +165,15 @@ class GitHubClient:
             ) from exc
         except urllib.error.URLError as exc:
             raise GitHubError(f"{method} {path} unreachable: {exc.reason}") from exc
-        return json.loads(body) if body else {}
+        if not body:
+            return {}
+        try:
+            document = json.loads(body)
+        except ValueError as exc:
+            # A 200 that is not JSON (an HTML error page from an intermediary)
+            # used to escape as JSONDecodeError and bypass every caller's
+            # ``except GitHubError``.
+            raise GitHubError(
+                f"{method} {path} returned a body that is not JSON"
+            ) from exc
+        return document if isinstance(document, dict) else {}
