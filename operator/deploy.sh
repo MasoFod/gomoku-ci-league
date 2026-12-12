@@ -137,19 +137,31 @@ REMOTE
 
 say "备份数据库到 $DB_BACKUP"
 # The match log is the only source of truth and the named volume is the only
-# copy of it.  sqlite3's own backup API is used inside the container, so the copy
-# is consistent even while the API is writing.
+# copy of it.  VACUUM INTO runs in a throwaway container that has the volume
+# mounted and writes straight into the host directory.
+#
+# Not ``docker compose exec`` plus ``docker compose cp``: the API's /tmp is a
+# tmpfs, which the daemon's copy endpoint cannot see, and an exec inside an ssh
+# heredoc swallows the rest of the script from stdin -- both silently, both
+# leaving no backup behind.
 remote "$DB_BACKUP" <<'REMOTE'
 set -euo pipefail
 cd "$1"
-if [ -z "$(docker compose ps -q api 2>/dev/null || true)" ]; then
-  echo "  api 容器未运行，跳过（首次部署没有数据可备份）"
+container=$(docker compose ps -aq api 2>/dev/null || true)
+if [ -z "$container" ]; then
+  echo "  api 容器不存在，跳过（首次部署没有数据可备份）"
   exit 0
 fi
-docker compose exec -T api python -c \
-  "import sqlite3; s=sqlite3.connect('/data/arena.db'); d=sqlite3.connect('/tmp/arena.db'); s.backup(d); d.close(); s.close()"
-docker compose cp api:/tmp/arena.db "$2" >/dev/null
-docker compose exec -T api rm -f /tmp/arena.db
+volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$container")
+image=$(docker inspect -f '{{.Config.Image}}' "$container")
+if [ -z "$volume" ] || [ -z "$image" ]; then
+  echo "  找不到数据卷或镜像，跳过数据库备份" >&2
+  exit 0
+fi
+docker run --rm -u 0 -e BACKUP="$2" \
+  -v "$volume:/data" -v "$(dirname "$2"):/backup" \
+  "$image" python -c "import os,sqlite3; t='/backup/'+os.path.basename(os.environ['BACKUP']); s=sqlite3.connect('/data/arena.db'); s.execute('VACUUM INTO '+repr(t)); s.close()" \
+  </dev/null
 ls -lh "$2" | awk '{print "  " $5, $9}'
 REMOTE
 
