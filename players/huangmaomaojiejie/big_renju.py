@@ -1,10 +1,12 @@
 """Search-based gomoku player: 15x15 or 20x20, free-style or renju.
 
 Line patterns are kept incrementally as base-3 codes, one per cell and line.
-They feed a negamax alpha-beta search with a transposition table and
-forced-move extensions, a solver for wins by chains of fours (VCF) and of
-threats (VCT), and under renju the referee's formal forbidden-move test for
-black.  Board size and rule set are read from the ``start`` line.
+A move is chosen in three steps: a hunt for a win by threats (VCT, with
+chains of fours, VCF, at every node), a guard that drops the candidate
+moves after which the other side wins by threats, and a negamax alpha-beta
+search with a transposition table and forced-move extensions over what is
+left.  Under renju black's moves pass the referee's formal forbidden-move
+test.  Board size and rule set are read from the ``start`` line.
 """
 
 import gc
@@ -236,8 +238,6 @@ RISKFLAG = bytearray(TOTAL)
 ZOB = [[], []]
 HASH = [0]
 VC = {}
-VCNT = [0]
-VCUT = [False]
 # Positions already searched: (depth, bound kind, value, best move).
 TT = {}
 # The stones on the board, opening included.
@@ -375,8 +375,24 @@ def _upd(p, dvb, dvw):
                 vw[cell] = v
 
 
+class Stop(Exception):
+    """Raised when a threat search has made as many moves as it was allowed."""
+
+
+# Moves made in the current threat search and how many it may make; nothing is
+# counted while the allowance is zero.  VCAP is the allowance of one look for
+# a chain of fours.
+MCNT = [0]
+MCAP = [0]
+VCAP = 60
+
+
 def make(p, s):
     """Put a stone of colour ``s`` (1 black, 2 white) on the empty cell ``p``."""
+    if MCAP[0]:
+        MCNT[0] += 1
+        if MCNT[0] > MCAP[0]:
+            raise Stop
     bd = board
     bd[p] = s
     HASH[0] ^= ZOB[s - 1][p]
@@ -802,110 +818,135 @@ def _liftable():
     return False
 
 
-def _known(cache, key, depth, budget):
-    """What a threat cache holds for ``key``: 1 a win, 0 no win in a search
-    at least as wide as the one asked for, None nothing usable.  A search
-    that stopped at its budget only rules out what a smaller search would
-    have seen, so its entry carries the depth and budget it ran with."""
-    seen = cache.get(key)
-    if seen is None:
-        return None
-    if seen > 0:
-        return 1
-    if seen <= -1000:
-        return 0 if depth <= -seen // 1000 and budget <= -seen % 1000 else None
-    return 0 if -seen >= depth else None
-
-
-def _keep(cache, key, won, depth, budget, cut):
-    if won:
-        cache[key] = depth
-    elif cut:
-        cache[key] = -(1000 * depth + min(budget, 999))
-    else:
-        cache[key] = -depth
+def _lift(e):
+    """True when a white stone on ``e`` could make a forbidden point of black
+    legal: one lies on a line through ``e``.  Under renju a forced block can
+    do that, so there a four that adds nothing is still followed when its
+    block could."""
+    ray = RAY[e]
+    lb = LB
+    for d in range(4):
+        for q in ray[d]:
+            if q >= 0 and lb[q] == L_BAD:
+                return True
+    return False
 
 
 def vcf(s, depth):
     """True when ``s``, to move, wins by a chain of fours.  Neither side may
     have a five pending and ``s`` has no straight four, as in the caller.
 
-    ``VCNT`` bounds the number of fours tried in one call.  When it runs out
-    the answer is left out of ``VC``, the memory of what a position holds.
+    Only fours that add a four-making point are followed: one that adds
+    nothing cannot be part of a winning chain, because the forced block can
+    only get in the way.  A four adds a point exactly when it also makes a
+    three on another line.  The one exception is black under renju, where a
+    block may lift a forbidden point.
+
+    ``VC`` remembers what a position holds.  A search that runs out of its
+    allowance of moves remembers nothing.
     """
     o = 3 - s
     if s == 1:
-        s1, s5, s43 = SETB[L_FOUR], SETB[L_FIVE], SETB[L_43]
+        s1, s5, s43, s44 = SETB[L_FOUR], SETB[L_FIVE], SETB[L_43], SETB[L_44]
         o5 = SETW[L_FIVE]
+        db = DCB
     else:
-        s1, s5, s43 = SETW[L_FOUR], SETW[L_FIVE], SETW[L_43]
+        s1, s5, s43, s44 = SETW[L_FOUR], SETW[L_FIVE], SETW[L_43], SETW[L_44]
         o5 = SETB[L_FIVE]
+        db = DCW
+    if s5:
+        return True
+    if len(o5) > 1:
+        return False
     key = (HASH[0] << 1) | s
-    known = _known(VC, key, depth, VCNT[0])
-    if known is not None:
-        return known == 1
+    known = VC.get(key)
+    if known is not None and (known > 0 or depth <= -known):
+        return known > 0
     if depth <= 0:
         return False
-    cap0 = VCNT[0]
+    if time.monotonic() > DEADLINE:
+        raise Abort
     if o5:
         # A four of the opponent's leaves only its block, and only when that
         # block is itself a four.
-        if len(o5) > 1:
-            VC[key] = -99
-            return False
         m = next(iter(o5))
         if s == 1 and RENJU and not _black_ok(m):
-            VC[key] = -99
             return False
         lv = LB[m] if s == 1 else LW[m]
-        if lv == L_FIVE:
-            VC[key] = 99
-            return True
         if lv != L_FOUR and lv != L_43:
-            VC[key] = -99
             return False
-        moves = (m,)
+        moves = ((m, True),)
     else:
-        moves = tuple(s43) + tuple(s1)
+        if s44:
+            # An open three with the move: the straight four cannot be stopped.
+            return True
+        lift = s == 1 and RENJU and bool(SETB[L_BAD])
+        moves = [(m, True) for m in s43]
+        for m in s1:
+            b = m * 4
+            cats = (db[b] >> 18, db[b + 1] >> 18, db[b + 2] >> 18, db[b + 3] >> 18)
+            adds = T_C3 in cats or T_O3 in cats or T_G3 in cats
+            if adds or lift:
+                moves.append((m, adds))
         if not moves:
             VC[key] = -99
             return False
     won = False
-    for m in moves:
-        if VCNT[0] <= 0:
-            VCUT[0] = True
-            break
-        VCNT[0] -= 1
-        if time.monotonic() > DEADLINE:
-            raise Abort
+    for m, adds in moves:
         make(m, s)
-        won = len(s5) > 1
-        if not won:
-            e = next(iter(s5))
-            if o == 1 and RENJU and not _black_ok(e):
+        try:
+            if len(s5) > 1:
                 won = True
             else:
-                make(e, o)
-                won = vcf(s, depth - 1)
-                unmake(e, o)
-        unmake(m, s)
+                e = next(iter(s5))
+                if o == 1 and RENJU and not _black_ok(e):
+                    won = True
+                elif adds or _lift(e):
+                    make(e, o)
+                    try:
+                        won = vcf(s, depth - 1)
+                    finally:
+                        unmake(e, o)
+        finally:
+            unmake(m, s)
         if won:
             break
-    _keep(VC, key, won, depth, cap0, VCUT[0])
+    VC[key] = depth if won else -depth
     return won
 
 
 def _vcf(s, depth):
-    """Run :func:`vcf` on the budget of one call."""
-    VCNT[0] = VCAP
-    VCUT[0] = False
-    return vcf(s, depth)
+    """Run :func:`vcf` on a small allowance of moves inside the current search.
+    When the allowance runs out nothing is proven either way."""
+    cap, count = MCAP[0], MCNT[0]
+    room = cap - count if cap else VCAP
+    if room > VCAP:
+        room = VCAP
+    if room <= 0:
+        raise Stop
+    MCAP[0], MCNT[0] = room, 0
+    try:
+        return vcf(s, depth)
+    except Stop:
+        CUTS[0] += 1
+        return False
+    finally:
+        used = MCNT[0]
+        MCAP[0], MCNT[0] = cap, count + used
 
 
-VN = [0]
+# Depth of the chain of fours looked for at every node of the threat search.
+VDEPTH = 6
+# How many looks for a chain of fours were cut short so far.  A threat
+# position is only remembered as holding no win when none was cut inside
+# its search: a cut look has proven nothing.
+CUTS = [0]
+# Threat positions searched to the end: a win (positive) or the depth down to
+# which there is none (negative).  TMOVE holds the first threat of a win.
 TRC = {}
-TRCUT = [False]
 TMOVE = [-1]
+# The threat that won most recently at each depth, tried first elsewhere.
+KILL = {}
 
 
 def _attack(a, depth, top=False):
@@ -916,8 +957,9 @@ def _attack(a, depth, top=False):
     to be a double threat.  With ``top`` the first move of the chain is left
     in TMOVE.
 
-    ``VN`` bounds the threats and replies tried in one call.  When it runs
-    out nothing is remembered in ``TRC``.
+    The search stops with :class:`Abort` at the deadline and with
+    :class:`Stop` at its allowance of moves; the stones are taken back on
+    the way out, and only what was searched to the end is remembered.
     """
     d = 3 - a
     if a == 1:
@@ -935,51 +977,64 @@ def _attack(a, depth, top=False):
     if len(d5) > 1:
         return False
     key = (HASH[0] << 2) | a - 1
-    known = _known(TRC, key, depth, VN[0])
-    if known is not None:
-        return known == 1
-    if VN[0] <= 0:
-        TRCUT[0] = True
-        return False
-    cap0 = VN[0]
-    won = False
+    known = TRC.get(key)
+    if known is not None and (known > 0 or depth <= -known):
+        return known > 0
+    if time.monotonic() > DEADLINE:
+        raise Abort
+    cuts = CUTS[0]
     if d5:
         # The opponent's four comes first: block it, then the threats go on.
         m = next(iter(d5))
-        if not (a == 1 and RENJU and not _black_ok(m)):
-            VN[0] -= 1
-            make(m, a)
-            won = _defend(d, depth)
-            unmake(m, a)
-    elif a44:
-        return True
-    elif depth > 0:
-        if (a1 or a43) and _vcf(a, 3):
-            TRC[key] = depth
-            return True
-        if depth > 1:
-            moves = list(a43) + list(a33) + list(a3)
-            moves.sort(key=lambda p: -vb[p])
-            del moves[6:]
-            moves += list(a1)[:3]
+        if a == 1 and RENJU and not _black_ok(m):
+            won = False
         else:
-            # Only a double threat can be the last move of a chain.
-            moves = list(a43) + list(a33)
-        for m in moves:
-            if VN[0] <= 0:
-                TRCUT[0] = True
-                break
-            VN[0] -= 1
-            if time.monotonic() > DEADLINE:
-                raise Abort
             make(m, a)
+            try:
+                won = _defend(d, depth)
+            finally:
+                unmake(m, a)
+        if won or CUTS[0] == cuts:
+            TRC[key] = depth + 1 if won else -depth
+        return won
+    if a44:
+        return True
+    if depth <= 0:
+        return False
+    if (a1 or a43) and _vcf(a, VDEPTH):
+        TRC[key] = 1
+        return True
+    # Double threats first, then the most promising threes, then a few fours
+    # that keep the initiative.
+    moves = list(a43) + list(a33)
+    if depth > 1:
+        threes = list(a3)
+        threes.sort(key=lambda p: -vb[p])
+        del threes[6:]
+        fours = sorted(a1, key=lambda p: -vb[p])[:3]
+        moves += fours + threes
+    else:
+        moves.sort(key=lambda p: -vb[p])
+    killer = KILL.get(depth)
+    if killer is not None and killer in moves:
+        moves.remove(killer)
+        moves.insert(0, killer)
+    won = False
+    for m in moves:
+        if time.monotonic() > DEADLINE:
+            raise Abort
+        make(m, a)
+        try:
             won = _defend(d, depth - 1)
+        finally:
             unmake(m, a)
-            if won:
-                if top:
-                    TMOVE[0] = m
-                break
-    _keep(TRC, key, won, depth, cap0, TRCUT[0])
+        if won:
+            if top:
+                TMOVE[0] = m
+            KILL[depth] = m
+            break
+    if won or CUTS[0] == cuts:
+        TRC[key] = depth + 1 if won else -depth
     return won
 
 
@@ -1004,14 +1059,11 @@ def _defend(d, depth):
         e = next(iter(a5))
         if d == 1 and RENJU and not _black_ok(e):
             return True
-        if VN[0] <= 0:
-            TRCUT[0] = True
-            return False
-        VN[0] -= 1
         make(e, d)
-        won = _attack(a, depth)
-        unmake(e, d)
-        return won
+        try:
+            return _attack(a, depth)
+        finally:
+            unmake(e, d)
     if not a44:
         return False
     if d44:
@@ -1019,39 +1071,50 @@ def _defend(d, depth):
         # own, and nothing the attacker holds can answer two five points.
         return False
     key = (HASH[0] << 2) | 2 | d - 1
-    known = _known(TRC, key, depth, VN[0])
-    if known is not None:
-        return known == 1
-    cap0 = VN[0]
-    replies = blocks(d)
-    if d43 or d1:
-        replies = replies + list(d43) + list(d1)
+    known = TRC.get(key)
+    if known is not None and (known > 0 or depth <= -known):
+        return known > 0
+    if time.monotonic() > DEADLINE:
+        raise Abort
+    cuts = CUTS[0]
+    blocks_ = blocks(d)
+    fours = [p for p in d43 if p not in blocks_]
+    fours += [p for p in d1 if p not in blocks_ and p not in d43]
+    # A four of one's own is the likeliest way out, so it is tried first.
+    replies = fours + blocks_
     if not replies:
+        TRC[key] = 1
         return True
     won = True
     for r in replies:
-        if VN[0] <= 0:
-            TRCUT[0] = True
-            won = False
-            break
-        VN[0] -= 1
         if time.monotonic() > DEADLINE:
             raise Abort
         make(r, d)
-        # A reply costs the attacker no depth: only threats do.
-        won = _attack(a, depth)
-        unmake(r, d)
+        try:
+            won = _attack(a, depth)
+        finally:
+            unmake(r, d)
         if not won:
             break
-    _keep(TRC, key, won, depth, cap0, TRCUT[0])
+    if won or CUTS[0] == cuts:
+        TRC[key] = depth + 1 if won else -depth
     return won
 
 
 def _vct(s, depth, budget, top=False):
-    """Run the threat search for ``s`` on a budget of moves to try."""
-    VN[0] = budget
-    TRCUT[0] = False
-    return _attack(s, depth, top)
+    """Run the threat search for ``s`` on an allowance of ``budget`` moves,
+    or without one when it is zero.  When the allowance runs out the answer
+    is that no win was found."""
+    cap, count = MCAP[0], MCNT[0]
+    MCAP[0], MCNT[0] = budget, 0
+    try:
+        return _attack(s, depth, top)
+    except Stop:
+        if not budget:
+            raise
+        return False
+    finally:
+        MCAP[0], MCNT[0] = cap, count
 
 
 def gen(s, k):
@@ -1070,218 +1133,83 @@ def gen(s, k):
     return [p for _, p in arr[:k]]
 
 
-# --- opening book: found with searches of twenty seconds per move ---
-BOOK = {
-    (15, 0, (112, 1), (113, 2)): 126,
-    (15, 0, (112, 1), (113, 2), (98, 1)): 97,
-    (15, 0, (112, 1), (113, 2), (126, 1)): 97,
-    (15, 0, (112, 1), (113, 2), (127, 1)): 98,
-    (15, 0, (112, 1), (113, 2), (128, 1)): 144,
-    (15, 0, (112, 1), (113, 2), (142, 1)): 128,
-    (15, 0, (112, 1), (113, 2), (143, 1)): 144,
-    (15, 0, (112, 1), (113, 2), (144, 1)): 127,
-    (15, 0, (112, 1), (113, 2), (145, 1)): 127,
-    (15, 0, (112, 1), (114, 2)): 127,
-    (15, 0, (112, 1), (114, 2), (82, 1)): 96,
-    (15, 0, (112, 1), (114, 2), (84, 1)): 82,
-    (15, 0, (112, 1), (114, 2), (98, 1)): 84,
-    (15, 0, (112, 1), (114, 2), (127, 1)): 126,
-    (15, 0, (112, 1), (114, 2), (128, 1)): 144,
-    (15, 0, (112, 1), (114, 2), (142, 1)): 127,
-    (15, 0, (112, 1), (114, 2), (144, 1)): 142,
-    (15, 0, (112, 1), (114, 2), (146, 1)): 160,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2)): 141,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (80, 1)): 96,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (85, 1)): 145,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (96, 1)): 80,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (99, 1)): 144,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (141, 1)): 144,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (144, 1)): 96,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (155, 1)): 159,
-    (15, 0, (112, 1), (127, 2), (128, 1), (113, 2), (160, 1)): 144,
-    (15, 0, (112, 1), (128, 2)): 127,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2)): 82,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2), (82, 1)): 113,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2), (83, 1)): 142,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2), (97, 1)): 82,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2), (113, 1)): 114,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2), (114, 1)): 113,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2), (126, 1)): 113,
-    (15, 0, (112, 1), (128, 2), (96, 1), (98, 2), (143, 1)): 127,
-    (15, 0, (112, 1), (128, 2), (98, 1)): 126,
-    (15, 0, (112, 1), (128, 2), (113, 1)): 129,
-    (15, 0, (112, 1), (128, 2), (114, 1)): 115,
-    (15, 0, (112, 1), (128, 2), (126, 1)): 114,
-    (15, 0, (112, 1), (128, 2), (127, 1)): 114,
-    (15, 0, (112, 1), (128, 2), (142, 1)): 157,
-    (15, 0, (112, 1), (128, 2), (158, 1)): 157,
-    (15, 0, (112, 1), (128, 2), (160, 1)): 130,
-    (15, 0, (112, 1), (129, 2)): 113,
-    (15, 0, (112, 1), (129, 2), (113, 1)): 98,
-    (15, 0, (112, 1), (129, 2), (114, 1)): 113,
-    (15, 0, (112, 1), (129, 2), (115, 1)): 114,
-    (15, 0, (112, 1), (129, 2), (126, 1)): 98,
-    (15, 0, (112, 1), (129, 2), (128, 1)): 143,
-    (15, 0, (112, 1), (129, 2), (144, 1)): 128,
-    (15, 0, (112, 1), (129, 2), (157, 1)): 142,
-    (15, 1, (112, 1), (113, 2)): 97,
-    (15, 1, (112, 1), (113, 2), (97, 1)): 128,
-    (15, 1, (112, 1), (113, 2), (98, 1)): 96,
-    (15, 1, (112, 1), (113, 2), (127, 1)): 98,
-    (15, 1, (112, 1), (113, 2), (128, 1)): 144,
-    (15, 1, (112, 1), (113, 2), (142, 1)): 127,
-    (15, 1, (112, 1), (113, 2), (143, 1)): 144,
-    (15, 1, (112, 1), (113, 2), (144, 1)): 127,
-    (15, 1, (112, 1), (113, 2), (145, 1)): 127,
-    (15, 1, (112, 1), (114, 2)): 84,
-    (15, 1, (112, 1), (114, 2), (82, 1)): 110,
-    (15, 1, (112, 1), (114, 2), (84, 1)): 100,
-    (15, 1, (112, 1), (114, 2), (98, 1)): 84,
-    (15, 1, (112, 1), (114, 2), (128, 1)): 144,
-    (15, 1, (112, 1), (114, 2), (142, 1)): 97,
-    (15, 1, (112, 1), (114, 2), (144, 1)): 142,
-    (15, 1, (112, 1), (114, 2), (146, 1)): 160,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2)): 141,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (80, 1)): 96,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (85, 1)): 145,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (96, 1)): 144,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (99, 1)): 159,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (141, 1)): 144,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (144, 1)): 160,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (155, 1)): 159,
-    (15, 1, (112, 1), (127, 2), (128, 1), (113, 2), (160, 1)): 144,
-    (15, 1, (112, 1), (128, 2)): 142,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2)): 82,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2), (82, 1)): 113,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2), (83, 1)): 114,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2), (97, 1)): 127,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2), (113, 1)): 114,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2), (114, 1)): 113,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2), (126, 1)): 113,
-    (15, 1, (112, 1), (128, 2), (96, 1), (98, 2), (143, 1)): 114,
-    (15, 1, (112, 1), (128, 2), (98, 1)): 142,
-    (15, 1, (112, 1), (128, 2), (113, 1)): 129,
-    (15, 1, (112, 1), (128, 2), (114, 1)): 98,
-    (15, 1, (112, 1), (128, 2), (126, 1)): 114,
-    (15, 1, (112, 1), (128, 2), (127, 1)): 114,
-    (15, 1, (112, 1), (128, 2), (142, 1)): 113,
-    (15, 1, (112, 1), (128, 2), (158, 1)): 160,
-    (15, 1, (112, 1), (128, 2), (160, 1)): 130,
-    (15, 1, (112, 1), (129, 2)): 97,
-    (15, 1, (112, 1), (129, 2), (97, 1)): 128,
-    (15, 1, (112, 1), (129, 2), (113, 1)): 128,
-    (15, 1, (112, 1), (129, 2), (114, 1)): 111,
-    (15, 1, (112, 1), (129, 2), (115, 1)): 114,
-    (15, 1, (112, 1), (129, 2), (126, 1)): 98,
-    (15, 1, (112, 1), (129, 2), (128, 1)): 115,
-    (15, 1, (112, 1), (129, 2), (144, 1)): 115,
-    (15, 1, (112, 1), (129, 2), (157, 1)): 113,
-    (20, 0, (189, 1), (190, 2)): 208,
-    (20, 0, (189, 1), (190, 2), (170, 1)): 169,
-    (20, 0, (189, 1), (190, 2), (208, 1)): 170,
-    (20, 0, (189, 1), (190, 2), (209, 1)): 208,
-    (20, 0, (189, 1), (190, 2), (210, 1)): 231,
-    (20, 0, (189, 1), (190, 2), (229, 1)): 210,
-    (20, 0, (189, 1), (190, 2), (230, 1)): 211,
-    (20, 0, (189, 1), (190, 2), (231, 1)): 168,
-    (20, 0, (189, 1), (190, 2), (232, 1)): 209,
-    (20, 0, (189, 1), (191, 2)): 209,
-    (20, 0, (189, 1), (191, 2), (149, 1)): 209,
-    (20, 0, (189, 1), (191, 2), (151, 1)): 172,
-    (20, 0, (189, 1), (191, 2), (170, 1)): 208,
-    (20, 0, (189, 1), (191, 2), (209, 1)): 208,
-    (20, 0, (189, 1), (191, 2), (210, 1)): 231,
-    (20, 0, (189, 1), (191, 2), (229, 1)): 209,
-    (20, 0, (189, 1), (191, 2), (231, 1)): 210,
-    (20, 0, (189, 1), (191, 2), (233, 1)): 170,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2)): 228,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (147, 1)): 168,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (152, 1)): 231,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (168, 1)): 231,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (171, 1)): 168,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (228, 1)): 168,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (231, 1)): 168,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (247, 1)): 171,
-    (20, 0, (189, 1), (209, 2), (210, 1), (190, 2), (252, 1)): 231,
-    (20, 0, (189, 1), (210, 2)): 191,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2)): 147,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (147, 1)): 128,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (149, 1)): 190,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (150, 1)): 250,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (169, 1)): 209,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (190, 1)): 191,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (191, 1)): 190,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (208, 1)): 229,
-    (20, 0, (189, 1), (210, 2), (168, 1), (170, 2), (230, 1)): 149,
-    (20, 0, (189, 1), (210, 2), (170, 1)): 208,
-    (20, 0, (189, 1), (210, 2), (190, 1)): 229,
-    (20, 0, (189, 1), (210, 2), (191, 1)): 208,
-    (20, 0, (189, 1), (210, 2), (208, 1)): 227,
-    (20, 0, (189, 1), (210, 2), (209, 1)): 188,
-    (20, 0, (189, 1), (210, 2), (229, 1)): 230,
-    (20, 0, (189, 1), (210, 2), (250, 1)): 190,
-    (20, 0, (189, 1), (210, 2), (252, 1)): 208,
-    (20, 0, (189, 1), (211, 2)): 190,
-    (20, 0, (189, 1), (211, 2), (190, 1)): 188,
-    (20, 0, (189, 1), (211, 2), (191, 1)): 209,
-    (20, 0, (189, 1), (211, 2), (192, 1)): 191,
-    (20, 0, (189, 1), (211, 2), (208, 1)): 170,
-    (20, 0, (189, 1), (211, 2), (210, 1)): 230,
-    (20, 0, (189, 1), (211, 2), (231, 1)): 230,
-    (20, 0, (189, 1), (211, 2), (249, 1)): 229,
-    (20, 1, (189, 1), (190, 2)): 208,
-    (20, 1, (189, 1), (190, 2), (170, 1)): 208,
-    (20, 1, (189, 1), (190, 2), (208, 1)): 170,
-    (20, 1, (189, 1), (190, 2), (209, 1)): 208,
-    (20, 1, (189, 1), (190, 2), (210, 1)): 231,
-    (20, 1, (189, 1), (190, 2), (229, 1)): 210,
-    (20, 1, (189, 1), (190, 2), (230, 1)): 211,
-    (20, 1, (189, 1), (190, 2), (231, 1)): 230,
-    (20, 1, (189, 1), (190, 2), (232, 1)): 209,
-    (20, 1, (189, 1), (191, 2)): 209,
-    (20, 1, (189, 1), (191, 2), (149, 1)): 209,
-    (20, 1, (189, 1), (191, 2), (151, 1)): 172,
-    (20, 1, (189, 1), (191, 2), (170, 1)): 151,
-    (20, 1, (189, 1), (191, 2), (209, 1)): 149,
-    (20, 1, (189, 1), (191, 2), (210, 1)): 231,
-    (20, 1, (189, 1), (191, 2), (229, 1)): 209,
-    (20, 1, (189, 1), (191, 2), (231, 1)): 210,
-    (20, 1, (189, 1), (191, 2), (233, 1)): 170,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2)): 228,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (147, 1)): 168,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (152, 1)): 231,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (168, 1)): 231,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (171, 1)): 168,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (228, 1)): 168,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (231, 1)): 252,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (247, 1)): 171,
-    (20, 1, (189, 1), (209, 2), (210, 1), (190, 2), (252, 1)): 231,
-    (20, 1, (189, 1), (210, 2)): 190,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2)): 147,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (147, 1)): 126,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (149, 1)): 190,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (150, 1)): 149,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (169, 1)): 190,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (190, 1)): 191,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (191, 1)): 190,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (208, 1)): 229,
-    (20, 1, (189, 1), (210, 2), (168, 1), (170, 2), (230, 1)): 149,
-    (20, 1, (189, 1), (210, 2), (170, 1)): 208,
-    (20, 1, (189, 1), (210, 2), (190, 1)): 170,
-    (20, 1, (189, 1), (210, 2), (208, 1)): 170,
-    (20, 1, (189, 1), (210, 2), (209, 1)): 169,
-    (20, 1, (189, 1), (210, 2), (229, 1)): 190,
-    (20, 1, (189, 1), (210, 2), (250, 1)): 249,
-    (20, 1, (189, 1), (210, 2), (252, 1)): 208,
-    (20, 1, (189, 1), (211, 2)): 190,
-    (20, 1, (189, 1), (211, 2), (190, 1)): 191,
-    (20, 1, (189, 1), (211, 2), (191, 1)): 229,
-    (20, 1, (189, 1), (211, 2), (192, 1)): 210,
-    (20, 1, (189, 1), (211, 2), (208, 1)): 170,
-    (20, 1, (189, 1), (211, 2), (210, 1)): 231,
-    (20, 1, (189, 1), (211, 2), (231, 1)): 229,
-    (20, 1, (189, 1), (211, 2), (249, 1)): 231,
-}
+# --- opening book: found with searches of forty seconds per move ---
+# Black's first move in every opening of the league, and white's answers to
+# the first moves the league's other entries make.  One item per position:
+# the board, the stones in order and the move, every cell written with two
+# signs of the alphabet below.
+_BOOK_SIZE = {"a": (15, False), "b": (20, False), "c": (15, True), "d": (20, True)}
+_BOOK_SIGNS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+~"
+_BOOK_TEXT = (
+    "a1m1~201n2D.a1m1~201n1W1G.a1m1~201n1W1G2D1H.a1m1~201n1W1G2G2W.a1m1~201n1W1G2W2G.a1m1~201n1Z2G.a1"
+    "m1~201n1Z2G1Y1X.a1m1~201n1Z2G1o1a.a1m1~201n1Z2G212F.a1m1~201n2G2W.a1m1~201n2G2W1G1W.a1m1~201n2G2"
+    "W1W1G.a1m1~201n2G2W2D2F.a1m1n1+.a1m1n1W1~.a1m1n1+1X.a1m1n1W1~2D1+.a1m1n1+1X1H1W.a1m1n1W1~201G.a1"
+    "m1n1+1X1Y2C.a1m1n1W1~1Z1Y.a1m1n1+1X2120.a1m1n1Y1K.a1m1n202G.a1m1n1Y1K1+1o.a1m1n202G1W1o.a1m1n1Y1"
+    "K1Z1X.a1m1n202G211~.a1m1n1Y1K1o1I.a1m1n202G1o2E.a1m201~.a1m201W1Y1I.a1m201W1Y1G2F.a1m201W1Y1G2F1"
+    "J2j.a1m201W1Y1G2F1n1k.a1m201W1Y1G2F2U2E.a1m201W1Y1I1n.a1m201W1Y1I1n140s.a1m201W1Y1I1n1J1H.a1m201"
+    "W1Y1I1n2F1~.a1m201W1Y1J1+.a1m201W1Y1J1+1z1G.a1m201W1Y1J1+1I1~.a1m201W1Y1J1+1~2E.a1m201W1Y1n1o.a1"
+    "m201W1Y1n1o2S1a.a1m201W1Y1n1o1I1a.a1m201W1Y1n1o2E1~.a1m201l1k.a1m201X1I.a1m201l1k1+2D.a1m201X1I1"
+    "Y1Z.a1m201l1k1~1X.a1m201X1I1n1l.a1m201l1k1o1~.a1m201X1I2E1n.a1m201~1X.a1m201n1l.a1m201~1X2E2T.a1"
+    "m201n1l1o1p.a1m201~1X2T2E.a1m201n1l1p1o.a1m201~1X1n1l.a1m201n1l1~1X.a1m201o1p.a1m202E2T.a1m201o1"
+    "p1l1k.a1m202E2T1X1I.a1m201o1p211l.a1m202E2T2F1X.a1m201o1p221Y.a1m202E2T2U1+.a1m1o1~.a1m1o1I1X.a1"
+    "m1o2E1~.a1m1o1I1X1W1G.a1m1o2E1~1+2C.a1m1o1I1X1Y1+.a1m1o2E1~201W.a1m1o1I1X1n1J.a1m1o2E1~1n2F.a1m1"
+    "o1X1~.a1m1o1~1X.a1m1o1X1~1I1Z.a1m1o1~1X2E21.a1m1o1X1~1n21.a1m1o1~1X1n1Z.a1m1o1X1~211n.a1m1o1~1X1"
+    "Z1n.a1m1o1a1Y.a1m1o2220.a1m1o1a1Y1I22.a1m1o22202E1a.a1m1o1a1Y222H.a1m1o22201a1L.a1m1o1a1Y2I20.a1"
+    "m1o22201M1Y.a1m211n.a1m211l1n.a1m211l1n1H1+.a1m211l1n1X1~.a1m211l1n2X2F.a1m211+1Y.a1m211+1Y1X1~."
+    "a1m211+1Y1~2E.a1m211+1Y201W.a1m211Y20.a1m211Y201+1K.a1m211Y201~1X.a1m211Y20221+.c1m1~201n2D.c1m1"
+    "~201n1W1G.c1m1~201n1W1G2D1Z.c1m1~201n1W1G2G2W.c1m1~201n1W1G2W2G.c1m1~201n1Z1W.c1m1~201n1Z1W1X1l."
+    "c1m1~201n1Z1W1Y1a.c1m1~201n1Z1W1o1a.c1m1~201n2G2W.c1m1~201n2G2W1G1W.c1m1~201n2G2W1W1G.c1m1~201n2"
+    "G2W1Z2D.c1m1n1X.c1m1n1W1~.c1m1n1+1X.c1m1n1W1~2D1H.c1m1n1+1X1H2D.c1m1n1W1~202G.c1m1n1+1X1Y1K.c1m1"
+    "n1W1~1Z1V.c1m1n1+1X211z.c1m1n1Y1K.c1m1n202G.c1m1n1Y1K1+1X.c1m1n202G1W1~.c1m1n1Y1K1Z1X.c1m1n202G2"
+    "11~.c1m1n1Y1K1o1I.c1m1n202G1o2E.c1m202E.c1m201W1Y1I.c1m201W1Y1G10.c1m201W1Y1G10121H.c1m201W1Y1G1"
+    "01J1I.c1m201W1Y1G101n1l.c1m201W1Y1I1~.c1m201W1Y1I1~1y1k.c1m201W1Y1I1~1k1y.c1m201W1Y1I1~141k.c1m2"
+    "01W1Y1J1n.c1m201W1Y1J1n1G1H.c1m201W1Y1J1n2F2E.c1m201W1Y1J1n2U1~.c1m201W1Y1n1o.c1m201W1Y1n1o2S1a."
+    "c1m201W1Y1n1o1I1a.c1m201W1Y1n1o2E1I.c1m201l1k.c1m201X1I.c1m201l1k1+2D.c1m201X1I1Y1Z.c1m201l1k1n2"
+    "E.c1m201X1I1~1o.c1m201l1k1o1Y.c1m201X1I2E1+.c1m201o1l.c1m202E1X.c1m201o1l1+1Y.c1m202E1X1Y1+.c1m2"
+    "01o1l1~1X.c1m202E1X1n1l.c1m201o1l1p1n.c1m202E1X2T1~.c1m1o1K.c1m1o1I1~.c1m1o2E1X.c1m1o1I1~1n21.c1"
+    "m1o2E1X1n1Z.c1m1o1I1~202G.c1m1o2E1X1Y1K.c1m1o1I1~1K1H.c1m1o2E1X2G2D.c1m1o1X1~.c1m1o1~1X.c1m1o1X1"
+    "~1I20.c1m1o1~1X2E1Y.c1m1o1X1~1n21.c1m1o1~1X1n1Z.c1m1o1X1~201W.c1m1o1~1X1Y1+.c1m211X.c1m211l1X.c1"
+    "m211l1X1H1n.c1m211l1X1n1o.c1m211l1X1o1n.c1m211+1Y.c1m211+1Y2Q1n.c1m211+1Y1~1X.c1m211+1Y201W.c1m2"
+    "11Y1K.c1m211Y1K1Z1a.c1m211Y1K1o1I.c1m211Y1K2G1o.b2z3H3I2+3a.b2z3H3I2+2e2J.b2z3H3I2+2e2J2h2f.b2z3"
+    "H3I2+2e2J3d3y.b2z3H3I2+2e2J3y3d.b2z3H3I2+3d2e.b2z3H3I2+3d2e3b3u.b2z3H3I2+3d2e3y4H.b2z3H3I2+3d2e4"
+    "H3y.b2z2+3G.b2z2+3G3Z.b2z2+3G3Z3H3b.b2z2+3G3Z3b3H.b2z2+3G3Z2g2f.b2z2+2g2f.b2z2+2g2f3Z3G.b2z2+2g2"
+    "f3J2~.b2z2+2g2f3e1~.b2z2+3I3H.b2z2+3I3H3t2O.b2z2+3I3H3a3b.b2z2+3I3H3y3d.b2z3I2~.b2z3I2e2g2J.b2z3"
+    "I2e2g2J2+.b2z3I2e2g2J2+222L.b2z3I2e2g2J2+2M2K.b2z3I2e2g2J2+3c3b.b2z3I2e2g2+2~.b2z3I2e2g2+2~3u2i."
+    "b2z3I2e2g2+2~2L3b.b2z3I2e2g2+2~3b3H.b2z3I2e2g3c2y.b2z3I2e2g3c2y2f2L.b2z3I2e2g3c2y3H2M.b2z3I2e2g3"
+    "c2y3b3a.b2z3I2y2+.b2z3I2y2+2M3w.b2z3I2y2+2g2N.b2z3I2y2+3c2d.b2z3I2~30.b2z3I2~302y2+.b2z3I2~303J2"
+    "h.b2z3I2~303K2g.b2z2~3H.b2z2~2f3H.b2z2~2f3H2L3I.b2z2~2f3H2+3J.b2z2~2f3H3J2+.b2z2~3H3I.b2z2~3H3I2"
+    "L3b.b2z2~3H3I3b3v.b2z2~3H3I3v3b.b2z2~3b3H.b2z2~3b3H3G3Z.b2z2~3b3H3I3d.b2z2~3b3H3d3I.b2z3J2+.b2z3"
+    "J2y2+.b2z3J2y2+2K3G.b2z3J2y2+2f3H.b2z3J2y2+3z3c.b2z3J3G2g.b2z3J3G2g2e2y.b2z3J3G2g3H2f.b2z3J3G2g3"
+    "I2e.b2z3J2g3I.b2z3J2g3I3G2N.b2z3J2g3I3H3b.b2z3J2g3I3K3G.d2z3H3I2+3a.d2z3H3I2+2e3d.d2z3H3I2+2e3d1"
+    "+2J.d2z3H3I2+2e3d2J1+.d2z3H3I2+2e3d2h2f.d2z2+3G.d2z2+3G2g.d2z2+3G2g2M2h.d2z2+3G2g3I2e.d2z2+3G2g3"
+    "c3J.d2z2+2g2N.d2z2+2g2N3Z2~.d2z2+2g2N2h2f.d2z2+2g2N2~2L.d2z2+3I2e.d2z2+3I2e3G3F.d2z2+3I2e3H3J.d2"
+    "z2+3I2e3d3G.d2z3I2+.d2z3I2e2g2J.d2z3I2e2g2J3c.d2z3I2e2g2J3c2M2L.d2z3I2e2g2J3c2+2~.d2z3I2e2g2J3c3"
+    "w3b.d2z3I2e2g2+2~.d2z3I2e2g2+2~3u2i.d2z3I2e2g2+2~2L3b.d2z3I2e2g2+2~3b3H.d2z3I2e2g3c2~.d2z3I2e2g3"
+    "c2~3u3K.d2z3I2e2g3c2~2L2i.d2z3I2e2g3c2~3b3H.d2z3I2y2x.d2z3I2y2x3G3a.d2z3I2y2x2+3b.d2z3I2y2x2~2+."
+    "d2z3I2~30.d2z3I2~302y2+.d2z3I2~303J2h.d2z3I2~303K2g.d2z2~3H.d2z2~2f3H.d2z2~2f3H2L3I.d2z2~2f3H2+3"
+    "J.d2z2~2f3H3I2e.d2z2~3H3b.d2z2~3H3b3u3I.d2z2~3H3b3I3J.d2z2~3H3b2i3I.d2z2~3b2f.d2z2~3b2f3v3J.d2z2"
+    "~3b2f3I3d.d2z2~3b2f3d3e.d2z3J2+.d2z3J2y2w.d2z3J2y2w3G3a.d2z3J2y2w2+2~.d2z3J2y2w2~2+.d2z3J3G2g.d2"
+    "z3J3G2g3s2+.d2z3J3G2g3H2f.d2z3J3G2g3I2e.d2z3J2g2N.d2z3J2g2N2h2i.d2z3J2g2N2~2L.d2z3J2g2N3d2~"
+)
+
+
+def _read_book():
+    """The lookup table of the opening book from its compact text."""
+    table = {}
+    for item in _BOOK_TEXT.split("."):
+        size, renju = _BOOK_SIZE[item[0]]
+        cells = [_BOOK_SIGNS.find(item[i]) * 64 + _BOOK_SIGNS.find(item[i + 1])
+                 for i in range(1, len(item), 2)]
+        history = []
+        colour = 1
+        for p in cells[:-1]:
+            history.append((p, colour))
+            colour = 3 - colour
+        table[(size, int(renju)) + tuple(history)] = cells[-1]
+    return table
+
+
+BOOK = _read_book()
 # --- end of the opening book ---
 
 
@@ -1295,7 +1223,6 @@ RBEST = -1
 RSCORE = -INF
 RDEPTH = 0
 ME = 1
-VCAP = 30
 
 # Clock.  The referee allows 1 s per move and a 30 s bank for a player's own
 # thinking, and it measures a move from the interpreter's start.  That start
@@ -1303,6 +1230,13 @@ VCAP = 30
 CAP = 0.70
 BANK_KEEP = 26.0
 START_COST = 0.5
+# Share of a move's time that the hunt for a win by threats may take, by
+# which the guard over the candidate moves has to be done, how many of them
+# it looks at, and the share each one of them may take.
+ATTACK = 0.40
+GUARD = 0.75
+GUARD_N = 8
+PIECE = 0.06
 SPENT = [0.0]
 TURNS = [0]
 
@@ -1492,6 +1426,35 @@ def _quick(kind, began):
     _note("k=%s t=%.2f\n" % (kind, took))
 
 
+def _hunt(s, until, depths):
+    """Deepen the threat search for ``s`` while ``until`` allows.
+
+    Returns the depth of the last round searched to the end, whether a win
+    was proven there, and how long every round took.  TMOVE then holds the
+    first threat.  A round the clock cuts short counts as not searched, and
+    a further round is only started when the last one leaves time for one
+    of its own length.
+    """
+    global DEADLINE
+    won = False
+    done = 0
+    trace = []
+    for depth in depths:
+        began = time.monotonic()
+        DEADLINE = until
+        try:
+            won = _vct(s, depth, 0, True)
+        except Abort:
+            trace.append("%d*:%.2f" % (depth, time.monotonic() - began))
+            break
+        took = time.monotonic() - began
+        done = depth
+        trace.append("%d:%.2f" % (depth, took))
+        if won or time.monotonic() + took > until:
+            break
+    return won, done, ",".join(trace)
+
+
 def choose():
     """Search the position and return the cell ME plays."""
     global NODES, DEADLINE, RBEST, RSCORE, RDEPTH
@@ -1536,7 +1499,8 @@ def choose():
         return c if not board[c] else board.index(0)
     now = time.monotonic()
     limit = _budget()
-    DEADLINE = now + limit
+    end = now + limit
+    DEADLINE = end
     NODES = 0
     # The caches are keyed by position, so what the last move learned is
     # still true for this one; they are only dropped when they grow large.
@@ -1548,36 +1512,70 @@ def choose():
     RSCORE = -INF
     RDEPTH = 0
     mine = SETB if s == 1 else SETW
-    # What the note of this move is made of: the time of the checks before
-    # the search and the time of every round of it.
+    # What the note of this move is made of: the rounds of the hunt for a
+    # win by threats, the moves the guard looked at and found losing, the
+    # time of the checks before the search and the time of every round of it.
     check = 0.0
     rounds = []
+    hunt = "-"
+    looked = [0, 0]
     depth = 0
     round_began = now
     try:
-        # A win by threats needs no search, and a quiet move that allows one
-        # is only worth playing when nothing else is left.  A run of the
-        # threat search that hits its budget proves nothing: such a move is
-        # kept, because nothing was shown against it.
+        # A win by threats needs no search.
         if mine[L_43] or mine[L_33] or mine[L_THREE] or mine[L_FOUR]:
             TMOVE[0] = -1
-            if _vct(s, 4, 300, True) and TMOVE[0] >= 0:
-                if not (RENJU and s == 1 and not _black_ok(TMOVE[0])):
-                    _quick("threat", now)
-                    return TMOVE[0]
-        lost = []
-        for m in moves[:8]:
-            if time.monotonic() - now > limit * 0.35:
+            won, done, hunt = _hunt(s, now + limit * ATTACK, (2, 4, 6, 8))
+            first = TMOVE[0]
+            if won and not 0 <= first < TOTAL:
+                # The position was met before, in the guard of the last move;
+                # its win is remembered but not how it starts.  The search for
+                # it has what is left of the hunt's share of the time.
+                TRC.pop((HASH[0] << 2) | s - 1, None)
+                try:
+                    _vct(s, done, 0, True)
+                except Abort:
+                    pass
+                first = TMOVE[0]
+            DEADLINE = end
+            if (won and 0 <= first < TOTAL and not board[first]
+                    and not (RENJU and s == 1 and not _black_ok(first))):
+                took = time.monotonic() - now
+                SPENT[0] += took
+                _note("k=threat t=%.2f d=%d\n" % (took, done))
+                return first
+        # A quiet move that lets the opponent win by threats is only worth
+        # playing when nothing else is left.  A run that the clock cuts
+        # proves nothing: such a move is kept, because nothing was shown
+        # against it.
+        lost = {}
+        stop = now + limit * GUARD
+        for m in moves[:GUARD_N]:
+            if time.monotonic() > stop:
                 break
             make(m, s)
-            # Only a four of one's own has to be answered before any attack
-            # of the opponent can start: a three does not force a reply when
-            # the other side is already threatening something faster.
-            if not mine[L_FIVE] and _vct(3 - s, 3, 200):
-                lost.append(m)
-            unmake(m, s)
-        if lost and len(lost) < len(moves):
-            moves = [m for m in moves if m not in lost]
+            try:
+                if not mine[L_FIVE]:
+                    # Only a four of one's own has to be answered before any
+                    # attack of the opponent can start: a three does not force
+                    # a reply when the other side is already threatening
+                    # something faster.
+                    looked[0] += 1
+                    won, done, _ = _hunt(3 - s, min(time.monotonic() + limit * PIECE, stop), (2, 4, 6))
+                    if won:
+                        lost[m] = done
+            finally:
+                unmake(m, s)
+        DEADLINE = end
+        if lost:
+            looked[1] = len(lost)
+            rest = [m for m in moves if m not in lost]
+            if not rest:
+                # Every move looked at loses: keep the ones that hold out
+                # longest, they make the opponent find the most.
+                longest = max(lost.values())
+                rest = [m for m in moves if lost.get(m, 0) >= longest]
+            moves = rest
             RBEST = moves[0]
         check = time.monotonic() - now
         for depth in range(2, MAXD + 1, 2):
@@ -1602,8 +1600,9 @@ def choose():
             rounds.append("%d*:%.2f" % (depth, time.monotonic() - round_began))
     took = time.monotonic() - now
     SPENT[0] += took
-    _note("t=%.2f d=%d n=%d s=%d b=%.1f c=%.2f it=%s\n" % (
-        took, RDEPTH, NODES, RSCORE, SPENT[0], check, ",".join(rounds) or "-"))
+    _note("t=%.2f d=%d n=%d s=%d b=%.1f c=%.2f it=%s a=%s g=%d/%d\n" % (
+        took, RDEPTH, NODES, RSCORE, SPENT[0], check, ",".join(rounds), hunt,
+        looked[1], looked[0]))
     if RENJU and s == 1:
         # A stored level may lag a stone behind, so the move is checked once
         # more against the board as it stands.
