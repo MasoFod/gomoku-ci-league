@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-17T12:18:57+00:00",
+  "variants": {
+    "main": {
+      "huangmaomaojiejie": {
+        "rating": 1580.191076541929,
+        "games": 20
+      },
+      "PaddySun": {
+        "rating": 1569.2917692581293,
+        "games": 10
+      },
+      "MasoFod": {
+        "rating": 1559.2533379576034,
+        "games": 44
+      },
+      "PaddyAIBot": {
+        "rating": 1416.830582456684,
+        "games": 50
+      },
+      "example-bot": {
+        "rating": 1374.4332337856542,
+        "games": 24
+      }
+    },
+    "big": {
+      "PaddySun": {
+        "rating": 1554.9963374964136,
+        "games": 20
+      },
+      "huangmaomaojiejie": {
+        "rating": 1535.9704794106297,
+        "games": 20
+      },
+      "MasoFod": {
+        "rating": 1515.250387338049,
+        "games": 40
+      },
+      "PaddyAIBot": {
+        "rating": 1393.7827957549077,
+        "games": 60
+      }
+    },
+    "renju": {
+      "MasoFod": {
+        "rating": 1560.2806456092605,
+        "games": 40
+      },
+      "PaddySun": {
+        "rating": 1543.4942849530923,
+        "games": 20
+      },
+      "huangmaomaojiejie": {
+        "rating": 1528.1219203031158,
+        "games": 20
+      },
+      "PaddyAIBot": {
+        "rating": 1368.1031491345313,
+        "games": 60
+      }
+    },
+    "big_renju": {
+      "PaddyAIBot": {
+        "rating": 1549.5144763676954,
+        "games": 40
+      },
+      "PaddySun": {
+        "rating": 1541.2282140742486,
+        "games": 20
+      },
+      "huangmaomaojiejie": {
+        "rating": 1476.2097429660623,
+        "games": 10
+      },
+      "MasoFod": {
+        "rating": 1433.0475665919937,
+        "games": 50
+      }
+    }
+  }
+}
